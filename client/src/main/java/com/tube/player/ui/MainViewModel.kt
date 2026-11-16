@@ -72,6 +72,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     /** Страница видео развёрнута; иначе — мини-плеер над вкладками. */
     var playerExpanded by mutableStateOf(false)
 
+    /** Телевизор: вернуть потерянный фокус (экран сменился) — первое нажатие стрелки не пропадает. true — вернули. */
+    var recoverFocus: (() -> Boolean)? = null
+
     val account: StateFlow<Account?> get() = container.accounts.account
 
     // Главная

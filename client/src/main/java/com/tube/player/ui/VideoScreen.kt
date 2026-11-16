@@ -137,6 +137,7 @@ fun VideoScreen(
     // Перемещаемый плеер создаётся один раз на страницу (здесь, а не в ветках раскладки: remember в каждой ветке
     // давал свой экземпляр — плеер пересоздавался, и при входе/выходе из полноэкранного режима мелькала обложка).
     val movable = rememberMovablePlayer()
+    val tv = LocalTv.current
     // Во весь экран фон плавно темнеет — плеер растёт на чёрном, без светлых краёв по пути.
     val pageBackground by androidx.compose.animation.animateColorAsState(if (fullscreen) Color.Black else TubeTheme.colors.background, androidx.compose.animation.core.tween(PlayerMoveMs, easing = PlayerMoveEasing), label = "pageBg")
     BoxWithConstraints(
@@ -208,7 +209,8 @@ fun VideoScreen(
             player, state, settings, fullscreen, actions,
             onSwipe = { dy -> if (!fullscreen && !settling) offset = dy.coerceAtLeast(0f) },
             onSwipeEnd = swipeEnd,
-            animate = sizeStable && landscape,
+            // Телевизор: видео на SurfaceView — без анимации границ (поверхность меняла бы размер каждый кадр).
+            animate = sizeStable && landscape && !tv,
             corner = if (wide && !fullscreen) 12.dp else 0.dp,
         )
         androidx.compose.ui.layout.LookaheadScope {
@@ -216,7 +218,13 @@ fun VideoScreen(
             val playerBox: @Composable (Modifier) -> Unit = { m -> movable(m, slot, lookahead) }
             when {
                 fullscreen || (landscape && !wide) -> playerBox(Modifier.fillMaxSize())
-                wide -> Row(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)) {
+                wide -> Row(
+                    Modifier
+                        .fillMaxSize()
+                        .windowInsetsPadding(WindowInsets.safeDrawing)
+                        // Телевизор: поля от краёв экрана (overscan).
+                        .then(if (tv) Modifier.padding(horizontal = TvSafe.Horizontal - 16.dp, vertical = TvSafe.Vertical - 8.dp) else Modifier),
+                ) {
                     // Планшет боком: плеер сверху слева (закреплён, под ним прокручивается описание),
                     // справа — похожие видео компактными строками: превью слева, название справа.
                     // Поля симметричные: плеер, текст и кнопки — в 16dp от краёв колонки, между колонками — тоже 16dp.
@@ -228,7 +236,7 @@ fun VideoScreen(
                             Modifier.weight(1f).fillMaxWidth().fadeInOnAppear(),
                             contentPadding = PaddingValues(start = 4.dp, end = 4.dp, bottom = 24.dp),
                         ) {
-                            info(state, subscribed, withComments, liked, disliked, comments)
+                            info(state, subscribed, withComments, liked, disliked, comments, tv)
                         }
                     }
                     Box(Modifier.weight(0.36f).fillMaxHeight().fadeInOnAppear()) {
@@ -250,7 +258,7 @@ fun VideoScreen(
                             Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 24.dp + WindowInsets.safeDrawing.asPaddingValues().calculateBottomPadding()),
                         ) {
-                            info(state, subscribed, withComments, liked, disliked, comments)
+                            info(state, subscribed, withComments, liked, disliked, comments, tv)
                             // Планшет стоя: похожие — в две колонки карточками, а не огромными превью во всю ширину.
                             if (twoColumns) related(state, hideShorts, actions, columns = 2) else related(state, hideShorts, actions, padded = true)
                         }
@@ -316,7 +324,7 @@ private fun Modifier.fadeInOnAppear(): Modifier = composed {
     graphicsLayer { this.alpha = alpha.value }
 }
 
-private fun LazyListScope.info(state: PlaybackState, subscribed: Boolean, actions: VideoActions, liked: Boolean, disliked: Boolean, comments: CommentsModel?) {
+private fun LazyListScope.info(state: PlaybackState, subscribed: Boolean, actions: VideoActions, liked: Boolean, disliked: Boolean, comments: CommentsModel?, tv: Boolean = false) {
     val item = state.details?.item ?: state.item ?: return
     item(key = "title") {
         val lang = LocalLanguage.current
@@ -401,9 +409,10 @@ private fun LazyListScope.info(state: PlaybackState, subscribed: Boolean, action
                 }
             }
             item { ActionPill(TubeIcons.Comment, tr("Комментарии", "Comments"), actions.onComments) }
-            item { ActionPill(TubeIcons.Share, tr("Поделиться", "Share"), actions.onShare) }
+            // Телевизор: «поделиться» и плавающее окно там не нужны.
+            if (!tv) item { ActionPill(TubeIcons.Share, tr("Поделиться", "Share"), actions.onShare) }
             item { ActionPill(TubeIcons.Headphones, tr("Фон", "Background"), actions.onBackground) }
-            item { ActionPill(TubeIcons.Popup, tr("Окно", "Window"), actions.onPopup) }
+            if (!tv) item { ActionPill(TubeIcons.Popup, tr("Окно", "Window"), actions.onPopup) }
             item { ActionPill(TubeIcons.Gear, tr("Качество", "Quality"), actions.onQuality) }
         }
     }

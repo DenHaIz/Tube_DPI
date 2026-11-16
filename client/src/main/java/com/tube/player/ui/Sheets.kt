@@ -600,7 +600,8 @@ private fun ToggleRow(title: String, status: String?, checked: Boolean, onChange
         Spacer(Modifier.size(12.dp))
         androidx.compose.material3.Switch(
             checked = checked,
-            onCheckedChange = onChange,
+            // Переключает вся строка; у самого переключателя нет своего нажатия — пульт не останавливается на нём дважды.
+            onCheckedChange = null,
             colors = androidx.compose.material3.SwitchDefaults.colors(
                 checkedTrackColor = colors.accent,
                 checkedThumbColor = colors.onAccent,

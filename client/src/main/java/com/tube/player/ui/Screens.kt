@@ -229,7 +229,7 @@ fun LibraryScreen(
             LocalCardInset provides if (phone) 12.dp else 0.dp,
         ) {
             LazyVerticalGrid(
-                columns = if (phone) GridCells.Fixed(1) else GridCells.Adaptive(GridMinCell),
+                columns = if (phone) GridCells.Fixed(1) else GridCells.Adaptive(if (LocalTv.current) TvGridMinCell else GridMinCell),
                 contentPadding = if (phone) edgeToEdge(gridPadding(padding)) else gridPadding(padding),
                 horizontalArrangement = Arrangement.spacedBy(16.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),

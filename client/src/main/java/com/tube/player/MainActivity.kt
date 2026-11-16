@@ -39,6 +39,9 @@ import com.tube.player.data.ThemeMode
 import com.tube.player.ui.MainViewModel
 import com.tube.player.ui.PlayerShell
 import com.tube.player.ui.ShellActions
+import com.tube.player.ui.LocalTv
+import com.tube.player.ui.TvKeys
+import com.tube.player.ui.isTv
 import com.tube.ui.i18n.LocalLanguage
 import com.tube.ui.theme.TubePalette
 import com.tube.ui.theme.TubeTheme
@@ -50,6 +53,8 @@ class MainActivity : ComponentActivity() {
     private val vm: MainViewModel by viewModels()
 
     private var pip by mutableStateOf(false)
+    /** Телевизор: управление пультом, без автоматической «картинки в картинке». */
+    private val tv by lazy { isTv() }
     private var fullscreen by mutableStateOf(false)
 
     private val notifications = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
@@ -131,7 +136,7 @@ class MainActivity : ComponentActivity() {
                     window.setBackgroundDrawable(android.graphics.drawable.ColorDrawable(if (expanded) android.graphics.Color.BLACK else getColor(R.color.window_background)))
                 }
             }
-            CompositionLocalProvider(LocalLanguage provides s.language) {
+            CompositionLocalProvider(LocalLanguage provides s.language, LocalTv provides tv) {
                 TubeTheme(darkTheme = dark, dynamic = s.dynamicColors, amoled = s.amoled, palette = TubePalette.Violet) {
                     PlayerShell(vm, actions, pip = pip, fullscreen = fullscreen)
                 }
@@ -189,7 +194,7 @@ class MainActivity : ComponentActivity() {
         // Окно PiP вырастает из самого плеера, а не из всего экрана.
         playerRect?.takeIf { videoOpen }?.let { builder.setSourceRectHint(it) }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            builder.setAutoEnterEnabled(videoOpen && container.settings.value?.autoPip != false)
+            builder.setAutoEnterEnabled(!tv && videoOpen && container.settings.value?.autoPip != false)
             builder.setSeamlessResizeEnabled(true)
         }
         return builder.build()
@@ -219,7 +224,7 @@ class MainActivity : ComponentActivity() {
     /** Android 8–11: автоматический PiP при выходе на рабочий стол — здесь (на 12+ его делает система). */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S && videoOpen && container.playback.player.isPlaying &&
+        if (!tv && Build.VERSION.SDK_INT < Build.VERSION_CODES.S && videoOpen && container.playback.player.isPlaying &&
             container.settings.value?.autoPip != false
         ) {
             enterPip()
@@ -236,6 +241,15 @@ class MainActivity : ComponentActivity() {
         fullscreen = on
         requestedOrientation = if (on) ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE else ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
         applySystemBars()
+    }
+
+    /**
+     * Пульт: стрелка, которую интерфейс не обработал, — значит, фокус потерялся (экран сменился).
+     * Возвращаем его, и нажатие не пропадает впустую.
+     */
+    override fun onKeyDown(keyCode: Int, event: android.view.KeyEvent): Boolean {
+        if (tv && TvKeys.isNavigation(keyCode) && vm.recoverFocus?.invoke() == true) return true
+        return super.onKeyDown(keyCode, event)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {

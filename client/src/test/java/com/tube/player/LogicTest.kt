@@ -339,4 +339,20 @@ class LogicTest {
         assertNull(com.tube.player.ui.parseDigits("3112202"))
         assertEquals("01.02.2024", com.tube.player.ui.formatDate(java.time.LocalDate.of(2024, 2, 1)))
     }
+
+    @Test
+    fun tvSeekStepsAndThumbnails() {
+        val step = com.tube.player.ui.TvKeys::seekStep
+        // Нажатие — 10 с; удержание — 30 с, долгое — 1/40 видео, но не меньше минуты.
+        assertEquals(10_000L, step(0, 3_600_000L))
+        assertEquals(30_000L, step(10, 3_600_000L))
+        assertEquals(90_000L, step(30, 3_600_000L))
+        assertEquals(60_000L, step(30, 600_000L))
+        val v = VideoItem("https://www.youtube.com/watch?v=dQw4w9WgXcQ", "t", thumbnail = "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg")
+        // Превью — 1280×720 (hq720), запасное — из выдачи.
+        assertEquals(
+            listOf("https://i.ytimg.com/vi_webp/dQw4w9WgXcQ/hq720.webp", "https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg"),
+            com.tube.player.youtube.thumbnailCandidates(v),
+        )
+    }
 }

@@ -56,6 +56,19 @@ import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.foundation.focusable
+import androidx.compose.foundation.focusGroup
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.semantics.contentDescription
@@ -164,9 +177,37 @@ fun PlayerView(
     // Удержание пальца в правой половине — ×2, пока палец на экране (как в YouTube).
     var boosting by remember { mutableStateOf(false) }
 
+    // Пульт телевизора: видео — сам элемент фокуса. Во весь экран без контролов: «ОК» — пауза/играть,
+    // ←/→ — ∓10 с, ↑/↓ — показать контролы (фокус на «пауза»); «назад» прячет контролы. На странице видео
+    // «ОК» по плееру — во весь экран.
+    val tv = LocalTv.current && !pipMode
+    val surfaceFocus = remember { FocusRequester() }
+    val playFocus = remember { FocusRequester() }
+    val controlsFocus = remember { FocusRequester() }
+    var focusInside by remember { mutableStateOf(false) }
+    var surfaceFocused by remember { mutableStateOf(false) }
+    var focusControls by remember { mutableStateOf(false) }
+    if (tv) {
+        LaunchedEffect(fullscreen) {
+            withFrameNanos { }
+            surfaceFocus.tryFocus()
+        }
+        LaunchedEffect(controls, focusControls) {
+            if (controls && focusControls) {
+                withFrameNanos { }
+                playFocus.tryFocus() || controlsFocus.tryFocus()
+                focusControls = false
+            }
+            // Контролы спрятались, пока на них был фокус, — он возвращается к видео (а не теряется).
+            if (!controls && focusInside) surfaceFocus.tryFocus()
+        }
+        androidx.activity.compose.BackHandler(enabled = fullscreen && controls) { controls = false }
+    }
+
     LaunchedEffect(controls, touchedAt, progress.playing) {
         if (controls && progress.playing) {
-            delay(3000)
+            // С пульта до кнопок идти дольше, чем дотянуться пальцем, — на телевизоре контролы видны 5 с.
+            delay(if (tv) 5000 else 3000)
             controls = false
         }
     }
@@ -189,6 +230,27 @@ fun PlayerView(
     var gestureCoords by remember { mutableStateOf<androidx.compose.ui.layout.LayoutCoordinates?>(null) }
     var pinching by remember { mutableStateOf(false) }
 
+    // Пульт: удержание ←/→ — перемотка всё быстрее, но сам переход — один, когда кнопку отпустили
+    // (иначе 20 переходов в секунду — 20 новых загрузок потока, на слабой приставке видео «застревает»).
+    var holdTarget by remember { mutableLongStateOf(-1L) }
+
+    fun holdSeek(side: Int, repeat: Int) {
+        val p = player ?: return
+        val duration = p.duration.takeIf { it > 0 } ?: return
+        if (holdTarget < 0) holdTarget = p.currentPosition
+        if (seekVisible && side != seekSide) seekTotal = 0
+        val step = TvKeys.seekStep(repeat, duration)
+        holdTarget = (holdTarget + side * step).coerceIn(0L, duration)
+        seekSide = side
+        seekTotal += (step / 1000).toInt()
+        seekVisible = true
+        seekAt = System.currentTimeMillis()
+    }
+
+    fun togglePlay() {
+        player?.let { if (it.isPlaying) it.pause() else it.play() }
+    }
+
     fun seek(side: Int) {
         if (seekVisible && side != seekSide) seekTotal = 0
         seekSide = side
@@ -199,7 +261,36 @@ fun PlayerView(
         player?.let { if (side > 0) it.seekForward() else it.seekBack() }
     }
 
-    BoxWithConstraints(modifier.background(Color.Black)) {
+    BoxWithConstraints(
+        modifier
+            .background(Color.Black)
+            .then(
+                if (tv) {
+                    Modifier
+                        .onFocusChanged { focusInside = it.hasFocus }
+                        // Любая кнопка пульта — «пользователь здесь»: контролы не прячутся, пока по ним ходят.
+                        .onPreviewKeyEvent {
+                            if (it.type == KeyEventType.KeyDown) touchedAt = System.currentTimeMillis()
+                            false
+                        }
+                        // Кнопки плеера на пульте: пауза/играть, перемотка.
+                        .onKeyEvent { e ->
+                            if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                            when (e.key) {
+                                Key.MediaPlayPause -> togglePlay()
+                                Key.MediaPlay -> player?.play()
+                                Key.MediaPause -> player?.pause()
+                                Key.MediaFastForward -> seek(1)
+                                Key.MediaRewind -> seek(-1)
+                                else -> return@onKeyEvent false
+                            }
+                            true
+                        }
+                } else {
+                    Modifier
+                },
+            ),
+    ) {
         val width = constraints.maxWidth.toFloat()
         val boxAspect = constraints.maxWidth.toFloat() / constraints.maxHeight.coerceAtLeast(1)
         val fillScale = if (fullscreen) maxOf(boxAspect / progress.aspect, progress.aspect / boxAspect).coerceIn(1f, 3f) else 1f
@@ -272,6 +363,71 @@ fun PlayerView(
                     )
                 }
                 .onGloballyPositioned { gestureCoords = it }
+                .then(
+                    if (tv) {
+                        Modifier
+                            .focusRequester(surfaceFocus)
+                            .testTag("player")
+                            .onFocusChanged { surfaceFocused = it.isFocused }
+                            .onKeyEvent { e ->
+                                val side = when (e.key) {
+                                    Key.DirectionLeft -> -1
+                                    Key.DirectionRight -> 1
+                                    else -> 0
+                                }
+                                // Отпустили ←/→ после удержания — один переход в накопленное место.
+                                if (e.type == KeyEventType.KeyUp && side != 0 && holdTarget >= 0) {
+                                    player?.seekTo(holdTarget)
+                                    holdTarget = -1L
+                                    return@onKeyEvent true
+                                }
+                                if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                                val repeat = e.nativeKeyEvent.repeatCount
+                                when {
+                                    !fullscreen -> if (TvKeys.isSelect(e)) {
+                                        onFullscreen(true)
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                    state.error != null -> if (TvKeys.isSelect(e)) {
+                                        onRetry()
+                                        true
+                                    } else {
+                                        false
+                                    }
+                                    // Контролы видны, а фокус у видео (например, пока грузится) — стрелка переводит его на кнопки.
+                                    controls && (TvKeys.isDirection(e) || TvKeys.isSelect(e)) -> {
+                                        focusControls = true
+                                        true
+                                    }
+                                    TvKeys.isSelect(e) -> {
+                                        if (state.skipButton != null) {
+                                            onSkip()
+                                        } else {
+                                            togglePlay()
+                                            controls = true
+                                            focusControls = true
+                                        }
+                                        true
+                                    }
+                                    side != 0 -> {
+                                        if (repeat == 0) seek(side) else holdSeek(side, repeat)
+                                        true
+                                    }
+                                    e.key == Key.DirectionUp || e.key == Key.DirectionDown -> {
+                                        controls = true
+                                        focusControls = true
+                                        true
+                                    }
+                                    else -> false
+                                }
+                            }
+                            .focusable()
+                    } else {
+                        Modifier
+                    },
+                )
                 .pointerInput(fullscreen) {
                     awaitEachGesture {
                         val down = awaitFirstDown(requireUnconsumed = false)
@@ -328,6 +484,17 @@ fun PlayerView(
                 },
         )
 
+        if (tv && !fullscreen) {
+            val frame by androidx.compose.animation.core.animateFloatAsState(if (surfaceFocused) 1f else 0f, Anim.fade(), label = "playerFocus")
+            val accent = TubeTheme.colors.accent
+            Canvas(Modifier.fillMaxSize()) {
+                if (frame > 0.01f) {
+                    val w = 4.dp.toPx()
+                    drawRoundRect(accent.copy(alpha = frame), Offset(w / 2, w / 2), Size(size.width - w, size.height - w), CornerRadius(12.dp.toPx()), style = androidx.compose.ui.graphics.drawscope.Stroke(w))
+                }
+            }
+        }
+
         AnimatedVisibility(
             progress.buffering || (state.loading && state.error == null),
             Modifier.align(Alignment.Center),
@@ -356,7 +523,20 @@ fun PlayerView(
             ) {
                 Icon(if (seekSide > 0) TubeIcons.Forward else TubeIcons.Rewind, null, tint = Color.White, modifier = Modifier.size(28.dp))
                 Spacer(Modifier.height(4.dp))
-                Text(lang.pick("$seekTotal секунд", "$seekTotal seconds"), style = MaterialTheme.typography.labelLarge, color = Color.White)
+                Text(
+                    if (seekTotal < 60) lang.pick("$seekTotal секунд", "$seekTotal seconds") else Format.millis(seekTotal * 1000L),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = Color.White,
+                )
+                // Удержание на пульте: куда попадём, когда кнопку отпустят.
+                if (holdTarget >= 0) {
+                    Text(
+                        Format.millis(holdTarget) + " / " + Format.millis(progress.duration),
+                        style = MaterialTheme.typography.titleMedium,
+                        color = Color.White,
+                        modifier = Modifier.padding(top = 6.dp),
+                    )
+                }
             }
         }
         hint?.let { Pill(it, Modifier.align(Alignment.TopCenter).padding(top = 24.dp)) }
@@ -389,6 +569,8 @@ fun PlayerView(
         AnimatedVisibility(controls && state.error == null, Modifier.fillMaxSize(), enter = fadeIn(androidx.compose.animation.core.tween(90)), exit = fadeOut(Anim.out())) {
             Controls(
                 player, state, progress, fullscreen,
+                tv = tv, playFocus = playFocus,
+                modifier = if (tv) Modifier.focusRequester(controlsFocus).focusGroup() else Modifier,
                 onToggle = { touchedAt = System.currentTimeMillis() },
                 onFullscreen = onFullscreen, onMinimize = onMinimize, onQuality = onQuality, onPopup = onPopup, onPip = onPip,
                 settings = settings,
@@ -494,14 +676,28 @@ private fun Controls(
     settings: PlayerSettings,
     fill: Boolean,
     onFill: () -> Unit,
+    tv: Boolean = false,
+    playFocus: FocusRequester? = null,
+    modifier: Modifier = Modifier,
 ) {
-    Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f))) {
+    Box(modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.38f))) {
         // Сверху: свернуть (во весь экран — растянуть), PiP, качество. Плавающее окно — кнопкой «Окно» под видео.
         Row(
-            Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = 8.dp, vertical = 6.dp),
+            Modifier.fillMaxWidth().align(Alignment.TopCenter).padding(horizontal = if (tv) 28.dp else 8.dp, vertical = if (tv) 20.dp else 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            if (fullscreen) {
+            // Телевизор: видео на SurfaceView не масштабируется слоем — «растянуть» там нет.
+            if (fullscreen && tv) {
+                // Телевизор: сверху — название видео (с дивана его не видно иначе).
+                Text(
+                    state.item?.title.orEmpty(),
+                    style = MaterialTheme.typography.titleLarge,
+                    color = Color.White,
+                    maxLines = 1,
+                    overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f).padding(end = 16.dp),
+                )
+            } else if (fullscreen) {
                 ControlIcon(if (fill) TubeIcons.Shrink else TubeIcons.Expand, if (fill) tr("Исходный размер", "Original size") else tr("Растянуть", "Zoom to fill")) {
                     onToggle()
                     onFill()
@@ -509,8 +705,9 @@ private fun Controls(
             } else {
                 ControlIcon(TubeIcons.ChevronDown, tr("Свернуть", "Minimize"), onClick = onMinimize)
             }
-            Spacer(Modifier.weight(1f))
-            ControlIcon(TubeIcons.Pip, tr("Картинка в картинке", "Picture-in-picture"), onClick = onPip)
+            if (!(fullscreen && tv)) Spacer(Modifier.weight(1f))
+            // Телевизор: «картинка в картинке» пультом не нужна.
+            if (!tv) ControlIcon(TubeIcons.Pip, tr("Картинка в картинке", "Picture-in-picture"), onClick = onPip)
             ControlIcon(TubeIcons.Gear, tr("Качество", "Quality")) { onToggle(); onQuality() }
         }
         // В центре: назад 10 с, пауза, вперёд 10 с.
@@ -520,7 +717,8 @@ private fun Controls(
             verticalAlignment = Alignment.CenterVertically,
         ) {
             ControlIcon(TubeIcons.Rewind, tr("Назад 10 с", "Back 10 s"), size = 56) { onToggle(); player?.seekBack() }
-            if (!progress.buffering) {
+            // Телевизор: кнопка не пропадает на время загрузки — иначе пропадал бы и фокус пульта на ней.
+            if (!progress.buffering || tv) {
                 ControlIcon(
                     when {
                         progress.ended -> TubeIcons.History
@@ -530,6 +728,7 @@ private fun Controls(
                     if (progress.playing) tr("Пауза", "Pause") else tr("Играть", "Play"),
                     size = 68,
                     animate = true,
+                    modifier = if (playFocus != null) Modifier.focusRequester(playFocus) else Modifier,
                 ) {
                     onToggle()
                     player?.let {
@@ -558,7 +757,8 @@ private fun Controls(
                 val live = state.item?.live == true
                 TimeLabel(progress, live)
                 Spacer(Modifier.weight(1f))
-                ControlIcon(if (fullscreen) TubeIcons.FullscreenExit else TubeIcons.Fullscreen, tr("Во весь экран", "Fullscreen")) { onFullscreen(!fullscreen) }
+                // Телевизор: из полного экрана выходят кнопкой «назад»; лишняя кнопка мешала бы пройти ↑ с полосы к «пауза».
+                if (!tv) ControlIcon(if (fullscreen) TubeIcons.FullscreenExit else TubeIcons.Fullscreen, tr("Во весь экран", "Fullscreen")) { onFullscreen(!fullscreen) }
             }
             if (state.item?.live != true) {
                 SeekBar(
@@ -568,6 +768,7 @@ private fun Controls(
                     segments = visibleSegments(state, settings),
                     onSeek = { onToggle(); player?.seekTo(it) },
                     onScrub = onToggle,
+                    tv = tv,
                 )
             }
         }
@@ -575,11 +776,11 @@ private fun Controls(
 }
 
 @Composable
-private fun ControlIcon(icon: ImageVector, description: String, size: Int = 44, animate: Boolean = false, onClick: () -> Unit) {
+private fun ControlIcon(icon: ImageVector, description: String, size: Int = 44, animate: Boolean = false, modifier: Modifier = Modifier, onClick: () -> Unit) {
     // Крупные кнопки по центру — на полупрозрачном круге, как в плеере YouTube.
     val round = size >= 52
     Box(
-        Modifier
+        modifier
             .size(size.dp)
             .bouncyClickable(pressedScale = 0.88f, onClick = onClick)
             .then(if (round) Modifier.background(Color.Black.copy(alpha = 0.35f), RoundedPill) else Modifier)
@@ -612,14 +813,58 @@ fun SeekBar(
     onSeek: (Long) -> Unit,
     onScrub: () -> Unit = {},
     modifier: Modifier = Modifier,
+    /** Пульт: полоса берёт фокус, ←/→ перематывают (удержание — всё быстрее). */
+    tv: Boolean = false,
 ) {
     val accent = TubeTheme.colors.accent
     var dragFraction by remember { mutableFloatStateOf(-1f) }
+    var focused by remember { mutableStateOf(false) }
+    // Цель перемотки с пульта: позиция плеера обновляется 4 раза в секунду, а нажатия идут чаще — шаги копятся здесь.
+    var keyTarget by remember { mutableLongStateOf(-1L) }
+    var keyAt by remember { mutableLongStateOf(0L) }
+    var holding by remember { mutableStateOf(false) }
+    LaunchedEffect(keyAt, holding) {
+        if (keyAt != 0L && !holding) {
+            delay(1200)
+            keyTarget = -1L
+        }
+    }
     // Позиция читается внутри рисования — полоса обновляется без перекомпоновки контролов.
     Box(
         modifier
             .fillMaxWidth()
             .height(28.dp)
+            .then(
+                if (tv) {
+                    Modifier
+                        .onFocusChanged { focused = it.isFocused }
+                        .onKeyEvent { e ->
+                            val dir = when (e.key) {
+                                Key.DirectionLeft -> -1
+                                Key.DirectionRight -> 1
+                                else -> 0
+                            }
+                            if (dir == 0 || duration <= 0) return@onKeyEvent false
+                            // Удержание: двигается только отметка; переход — один, когда кнопку отпустили.
+                            if (e.type == KeyEventType.KeyUp) {
+                                if (holding && keyTarget >= 0) onSeek(keyTarget)
+                                holding = false
+                                return@onKeyEvent true
+                            }
+                            if (e.type != KeyEventType.KeyDown) return@onKeyEvent false
+                            val repeat = e.nativeKeyEvent.repeatCount
+                            val base = if (keyTarget >= 0) keyTarget else position()
+                            keyTarget = (base + dir * TvKeys.seekStep(repeat, duration)).coerceIn(0L, duration)
+                            keyAt = System.currentTimeMillis()
+                            onScrub()
+                            if (repeat == 0) onSeek(keyTarget) else holding = true
+                            true
+                        }
+                        .focusable()
+                } else {
+                    Modifier
+                },
+            )
             .pointerInput(duration) {
                 detectTapGestures { offset -> if (duration > 0) onSeek((offset.x / size.width * duration).toLong()) }
             }
@@ -640,8 +885,13 @@ fun SeekBar(
         contentAlignment = Alignment.Center,
     ) {
         Canvas(Modifier.fillMaxWidth().height(14.dp)) {
-            val fraction = if (dragFraction >= 0) dragFraction else if (duration > 0) position().toFloat() / duration else 0f
-            val h = 4.dp.toPx()
+            val fraction = when {
+                dragFraction >= 0 -> dragFraction
+                duration <= 0 -> 0f
+                keyTarget >= 0 -> keyTarget.toFloat() / duration
+                else -> position().toFloat() / duration
+            }
+            val h = if (focused) 6.dp.toPx() else 4.dp.toPx()
             val y = (size.height - h) / 2
             val r = CornerRadius(h / 2)
             drawRoundRect(Color.White.copy(alpha = 0.25f), Offset(0f, y), Size(size.width, h), r)
@@ -657,8 +907,11 @@ fun SeekBar(
                     drawRect(Color(s.category.color), Offset(x0, y), Size((x1 - x0).coerceAtLeast(2f), h))
                 }
             }
-            val knob = if (dragFraction >= 0) 8.dp.toPx() else 6.dp.toPx()
-            drawCircle(accent, knob, Offset(size.width * fraction.coerceIn(0f, 1f), size.height / 2))
+            val knob = if (dragFraction >= 0 || focused) 8.dp.toPx() else 6.dp.toPx()
+            val center = Offset(size.width * fraction.coerceIn(0f, 1f), size.height / 2)
+            // В фокусе пульта — светлый ободок вокруг ползунка: видно, что полоса выбрана.
+            if (focused) drawCircle(Color.White, knob + 3.dp.toPx(), center)
+            drawCircle(accent, knob, center)
         }
     }
 }

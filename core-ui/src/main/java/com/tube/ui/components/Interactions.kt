@@ -9,6 +9,11 @@ import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.collectIsFocusedAsState
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.drawscope.Stroke
+import com.tube.ui.theme.TubeTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -49,7 +54,10 @@ fun Modifier.bouncyClickable(
 ): Modifier {
     val interaction = remember { MutableInteractionSource() }
     val pressed by interaction.collectIsPressedAsState()
+    val focused by interaction.collectIsFocusedAsState()
     val scale = animateFloatAsState(if (pressed) pressedScale else 1f, Motion.bouncy(), label = "press")
+    // Фокус с пульта или клавиатуры (на касаниях его не бывает): элемент чуть растёт и обводится цветом акцента.
+    val focus = animateFloatAsState(if (focused) 1f else 0f, Motion.snappy(), label = "focus")
     val clickable = if (onLongClick != null) {
         Modifier.combinedClickable(
             interactionSource = interaction,
@@ -70,12 +78,45 @@ fun Modifier.bouncyClickable(
     }
     return this
         .graphicsLayer {
-            scaleX = scale.value
-            scaleY = scale.value
+            val grow = 1f + (focusScale(size.width, size.height, density) - 1f) * focus.value
+            scaleX = scale.value * grow
+            scaleY = scale.value * grow
         }
+        .focusRing(TubeTheme.colors.accent) { focus.value }
         .then(if (glowColor != null) Modifier.pressGlow(interaction, glowColor, glowShape) else Modifier)
         .then(clickable)
 }
+
+/** Насколько растёт элемент в фокусе: кнопки заметно, карточки меньше, строки во всю ширину — едва. */
+private fun focusScale(width: Float, height: Float, density: Float): Float {
+    val side = maxOf(width, height) / density
+    return when {
+        side < 160f -> 1.08f
+        side < 420f -> 1.04f
+        else -> 1.015f
+    }
+}
+
+/**
+ * Обводка фокуса (пульт, клавиатура): [progress] 0…1 — видимость. Невысокие элементы (кнопки, чипы) — капсулой,
+ * крупные (карточки, строки) — скруглённым прямоугольником; обводка чуть снаружи, чтобы не наезжать на содержимое.
+ */
+fun Modifier.focusRing(color: Color, progress: () -> Float): Modifier =
+    drawWithContent {
+        drawContent()
+        val p = progress()
+        if (p <= 0.01f) return@drawWithContent
+        val stroke = 3.dp.toPx()
+        val out = 3.dp.toPx()
+        val radius = if (size.height <= 64.dp.toPx()) size.height / 2 + out else 12.dp.toPx() + out
+        drawRoundRect(
+            color = color.copy(alpha = color.alpha * p),
+            topLeft = Offset(-out + stroke / 2, -out + stroke / 2),
+            size = Size(size.width + 2 * out - stroke, size.height + 2 * out - stroke),
+            cornerRadius = CornerRadius(radius),
+            style = Stroke(stroke),
+        )
+    }
 
 /** Мягкое пятно света под пальцем: появляется пружиной и плавно тает после отпускания. */
 @Composable

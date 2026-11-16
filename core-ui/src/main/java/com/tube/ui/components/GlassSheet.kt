@@ -17,7 +17,15 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.focusGroup
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.withFrameNanos
+import androidx.compose.ui.composed
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.testTag
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -111,8 +119,8 @@ private fun SheetBody(
             Modifier
                 .fillMaxSize()
                 .background(colors.scrim)
-                // Во время исчезновения фон не перехватывает касания.
-                .then(if (visible) Modifier.clickable(interactionSource = null, indication = null, onClick = onDismiss) else Modifier),
+                // Во время исчезновения фон не перехватывает касания. Не clickable: фон не должен брать фокус пульта.
+                .then(if (visible) Modifier.pointerInput(Unit) { detectTapGestures { onDismiss() } } else Modifier),
         )
     }
     AnimatedVisibility(
@@ -231,13 +239,8 @@ private fun SheetBody(
                             Modifier.liquidGlass(Shapes.Sheet, tint = colors.background.copy(alpha = if (colors.isDark) 0.74f else 0.66f))
                         },
                     )
-                    .then(
-                        if (visible) {
-                            Modifier.clickable(interactionSource = null, indication = null) { /* не пропускать тапы к фону */ }
-                        } else {
-                            Modifier
-                        },
-                    )
+                    .then(if (visible) Modifier.pointerInput(Unit) { detectTapGestures { /* не пропускать тапы к фону */ } } else Modifier)
+                    .sheetFocus(visible)
                     .nestedScroll(nestedScroll)
                     // Участки без прокрутки (ручка, заголовок) тоже тянут лист.
                     .pointerInput(Unit) {
@@ -326,7 +329,8 @@ private fun SidePanel(
                         Modifier.liquidGlass(shape, tint = colors.background.copy(alpha = if (colors.isDark) 0.74f else 0.66f))
                     },
                 )
-                .then(if (visible) Modifier.clickable(interactionSource = null, indication = null) { } else Modifier)
+                .then(if (visible) Modifier.pointerInput(Unit) { detectTapGestures { } } else Modifier)
+                .sheetFocus(visible)
                 .pointerInput(Unit) {
                     val tracker = VelocityTracker()
                     detectHorizontalDragGestures(
@@ -347,4 +351,22 @@ private fun SidePanel(
             content()
         }
     }
+}
+
+/**
+ * Пульт: открытый лист забирает фокус (первый элемент) и не отпускает его за свои края — стрелки не уводят
+ * к экрану под листом. На касаниях фокуса нет, и запрос ничего не меняет.
+ */
+private fun Modifier.sheetFocus(visible: Boolean): Modifier = composed {
+    val requester = remember { FocusRequester() }
+    LaunchedEffect(visible) {
+        if (visible) {
+            withFrameNanos { }
+            runCatching { requester.requestFocus() }
+        }
+    }
+    focusRequester(requester)
+        .focusProperties { onExit = { if (visible) cancelFocusChange() } }
+        .focusGroup()
+        .testTag("sheet")
 }

@@ -79,6 +79,8 @@ class PlayerController(
     private val onNetworkTrouble: () -> Unit = {},
 ) {
     val player: ExoPlayer = ExoPlayer.Builder(context)
+        // Аппаратный декодер не запустился (слабые приставки, занятый декодер) — следующий подходящий, а не ошибка.
+        .setRenderersFactory(androidx.media3.exoplayer.DefaultRenderersFactory(context).setEnableDecoderFallback(true))
         // Старт после ~1 с буфера (по умолчанию 2,5 с), после остановки — 2 с; дальше копим до 50 с.
         .setLoadControl(
             androidx.media3.exoplayer.DefaultLoadControl.Builder()

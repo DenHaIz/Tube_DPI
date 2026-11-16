@@ -22,8 +22,11 @@ class PlayerApp : Application(), SingletonImageLoader.Factory {
     /** Превью и аватары тоже через byedpi: i.ytimg.com и yt3.ggpht.com могут быть недоступны напрямую. */
     override fun newImageLoader(context: PlatformContext): ImageLoader = ImageLoader.Builder(context)
         .components { add(OkHttpNetworkFetcherFactory(callFactory = { container.http })) }
-        .memoryCache { MemoryCache.Builder().maxSizePercent(context, 0.2).build() }
+        // Мало памяти (ТВ-приставки, бюджетные телефоны) — кэш превью вдвое меньше.
+        .memoryCache { MemoryCache.Builder().maxSizePercent(context, if (lowRam()) 0.1 else 0.2).build() }
         .diskCache { DiskCache.Builder().directory(cacheDir.resolve("images")).maxSizeBytes(150L * 1024 * 1024).build() }
         .crossfade(true)
         .build()
+
+    private fun lowRam() = getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
 }

@@ -95,6 +95,7 @@ fun watchUrl(id: String) = "https://www.youtube.com/watch?v=$id"
  */
 fun thumbnailCandidates(video: VideoItem): List<String> {
     val id = videoId(video.url)
+    // hq720 (1280×720) — самое чёткое превью YouTube: maxresdefault на деле тоже 1280×720, а у многих видео его нет (404).
     val hd = if (id != null && !video.live) "https://i.ytimg.com/vi_webp/$id/hq720.webp" else null
     return listOfNotNull(hd, video.thumbnail).distinct()
 }

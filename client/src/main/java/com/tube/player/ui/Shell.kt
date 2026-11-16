@@ -58,8 +58,13 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.foundation.focusGroup
+import androidx.compose.ui.focus.FocusDirection
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.focusRestorer
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
@@ -141,18 +146,58 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
     val login = route == Route.Login
     val searching = route == Route.Search
     val hasMini = state.item != null && !vm.playerExpanded
+    val tv = LocalTv.current
+    val videoOpen = vm.playerExpanded && state.item != null
 
     BackHandler(enabled = vm.canGoBack && sheet == Sheet.None) {
         if (fullscreen) actions.setFullscreen(false) else vm.back()
     }
 
+    // Пульт: экран, боковая панель и страница видео — отдельные группы фокуса. Экран помнит последний элемент
+    // (вернулись из видео — фокус на той же карточке), страница видео не выпускает фокус к экрану под ней.
+    val contentFocus = remember { FocusRequester() }
+    val railFocus = remember { FocusRequester() }
+    val videoFocus = remember { FocusRequester() }
+    var shellHasFocus by remember { mutableStateOf(false) }
+    var baseHasFocus by remember { mutableStateOf(false) }
+    var videoHasFocus by remember { mutableStateOf(false) }
+    val recover by androidx.compose.runtime.rememberUpdatedState {
+        when {
+            sheet != Sheet.None -> false
+            videoOpen -> videoFocus.tryFocus()
+            else -> contentFocus.tryFocus() || railFocus.tryFocus()
+        }
+    }
+    val lost by androidx.compose.runtime.rememberUpdatedState { !shellHasFocus || (if (videoOpen) !videoHasFocus else !baseHasFocus) }
+    if (tv) {
+        androidx.compose.runtime.DisposableEffect(vm) {
+            vm.recoverFocus = { lost() && recover() }
+            onDispose { vm.recoverFocus = null }
+        }
+        // Видео на телевизоре открывается сразу во весь экран; «назад» — к странице с описанием и похожими.
+        LaunchedEffect(videoOpen, state.item?.url) { if (videoOpen) actions.setFullscreen(true) }
+        // Лист закрылся — фокус сразу туда, откуда его открыли.
+        LaunchedEffect(sheet) {
+            if (sheet == Sheet.None) {
+                androidx.compose.runtime.withFrameNanos { }
+                if (lost()) recover()
+            }
+        }
+        // Сменился экран (вкладка, канал, закрыли видео) — фокус на новом экране, когда переход закончится.
+        LaunchedEffect(videoOpen, route, vm.tab) {
+            kotlinx.coroutines.delay(450)
+            if (sheet == Sheet.None && lost()) recover()
+        }
+    }
+
     CompositionLocalProvider(LocalHazeState provides hazeState) {
-        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize()) {
+        androidx.compose.foundation.layout.BoxWithConstraints(Modifier.fillMaxSize().onFocusChanged { shellHasFocus = it.hasFocus }) {
             Box(Modifier.fillMaxSize().background(TubeTheme.colors.background))
 
             // Планшет (или широкий экран) боком: всё управление — в панели у правого края (логотип, вкладки, поиск,
             // обход, настройки), верхней панели нет — контент начинается от самого верха; внизу только мини-плеер.
-            val rail = maxWidth >= WideMin && maxWidth > maxHeight && !login
+            // Телевизор — всегда так.
+            val rail = (tv || (maxWidth >= WideMin && maxWidth > maxHeight)) && !login
             // Сменилось ли положение в этом кадре — тогда «Player» у логотипа плавно уходит или возвращается.
             var lastRail by remember { mutableStateOf(rail) }
             val railChanged = lastRail != rail
@@ -161,18 +206,22 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
             val topBar = !login && (!rail || route != null)
             val insets = WindowInsets.safeDrawing.asPaddingValues()
             val dir = LocalLayoutDirection.current
+            // Телевизор: поля от краёв (overscan) — слева и сверху/снизу; справа боковая панель.
+            val tvH = if (tv && !login) TvSafe.Horizontal else 0.dp
+            val tvV = if (tv && !login) TvSafe.Vertical else 0.dp
             val padding = PaddingValues(
-                start = insets.calculateStartPadding(dir),
+                start = insets.calculateStartPadding(dir) + tvH,
                 end = insets.calculateEndPadding(dir) + if (rail) RailWidth else 0.dp,
-                top = insets.calculateTopPadding() + when {
+                top = insets.calculateTopPadding() + tvV + when {
                     login -> 0.dp
                     topBar -> TopBarHeight
                     else -> 8.dp
                 },
-                bottom = insets.calculateBottomPadding() + (if (rail) 0.dp else BottomBarHeight) + (if (hasMini) MiniHeight + (if (maxWidth >= 600.dp) MiniCardExtra else 0.dp) else 0.dp) + 8.dp,
+                bottom = insets.calculateBottomPadding() + tvV + (if (rail) 0.dp else BottomBarHeight) + (if (hasMini) MiniHeight + (if (maxWidth >= 600.dp) MiniCardExtra else 0.dp) else 0.dp) + 8.dp,
             )
             val key: Any = route ?: vm.tab
-            Box(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize().onFocusChanged { baseHasFocus = it.hasFocus }.focusGroup()) {
+            Box(Modifier.fillMaxSize().focusRequester(contentFocus).focusRestorer().focusGroup()) {
                 AnimatedContent(
                     key,
                     transitionSpec = {
@@ -246,6 +295,7 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
             if (!login) {
                 AnimatedVisibility(topBar, enter = fadeIn(Anim.fade()), exit = fadeOut(Anim.out())) {
                 TopBar(
+                    tv = tv,
                     rail = rail,
                     railChanged = railChanged,
                     searching = searching,
@@ -261,7 +311,7 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                     account = account,
                 )
                 }
-                BottomArea(vm, state, hasMini, rail, onClose = { playback.close() })
+                BottomArea(vm, state, hasMini, rail, tv, onClose = { playback.close() })
                 AnimatedVisibility(
                     rail,
                     Modifier.align(Alignment.TopEnd),
@@ -273,8 +323,11 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                         onSearch = { vm.push(Route.Search) },
                         onBypass = { sheet = Sheet.Bypass },
                         onSettings = { sheet = Sheet.Settings },
+                        tv = tv,
+                        modifier = Modifier.focusRequester(railFocus).focusRestorer().focusGroup(),
                     )
                 }
+            }
             }
 
             // Страница видео поверх всего — «выезжает» снизу, как в YouTube.
@@ -306,6 +359,11 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                         onPlayerBounds = actions.playerBounds,
                     ),
                     hideShorts = hideShorts,
+                    modifier = Modifier
+                        .focusRequester(videoFocus)
+                        .onFocusChanged { videoHasFocus = it.hasFocus }
+                        .focusProperties { onExit = { if (videoOpen) cancelFocusChange() } }
+                        .focusGroup(),
                     comments = state.item?.url?.takeIf { it.isNotEmpty() }?.let { vm.comments(it) },
                     liked = state.item?.let { item -> liked.any { it.id == item.id } } == true,
                     visible = vm.playerExpanded,
@@ -495,6 +553,7 @@ private fun SettingsButton(account: com.tube.player.account.Account?, onClick: (
 /** Верхняя панель как в YouTube: логотип с названием слева, значки 24dp справа; в поиске — поле на всю ширину. */
 @Composable
 private fun TopBar(
+    tv: Boolean,
     rail: Boolean,
     railChanged: Boolean,
     searching: Boolean,
@@ -516,7 +575,8 @@ private fun TopBar(
             .background(colors.background.copy(alpha = 0.97f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
             // Боком справа — боковая панель: верхняя заканчивается у неё.
-            .padding(end = if (rail) RailWidth else 0.dp),
+            .padding(end = if (rail) RailWidth else 0.dp)
+            .then(if (tv) Modifier.padding(start = TvSafe.Horizontal, top = TvSafe.Vertical) else Modifier),
     ) {
         Row(
             Modifier.fillMaxWidth().height(TopBarHeight).padding(horizontal = 4.dp),
@@ -625,18 +685,27 @@ private fun NavRail(
     onSearch: () -> Unit,
     onBypass: () -> Unit,
     onSettings: () -> Unit,
+    tv: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
     Column(
-        Modifier
+        modifier
             .fillMaxHeight()
             .background(TubeTheme.colors.background.copy(alpha = 0.97f))
             .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.End))
             .width(RailWidth)
-            .padding(vertical = 12.dp),
+            .padding(vertical = if (tv) 12.dp + TvSafe.Vertical else 12.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        // Логотип — кнопка: маленькое меню с обходом и настройками (точка — состояние обхода).
-        BrandMenu(railChanged, bypass, account, onBypass, onSettings)
+        if (tv) {
+            // Телевизор: выпадающее меню пультом неудобно — обход и настройки отдельными кнопками внизу панели.
+            Box(Modifier.fillMaxWidth().height(40.dp), contentAlignment = Alignment.Center) {
+                Brand(compact = true, animate = false, modifier = Modifier.wrapContentWidth(unbounded = true))
+            }
+        } else {
+            // Логотип — кнопка: маленькое меню с обходом и настройками (точка — состояние обхода).
+            BrandMenu(railChanged, bypass, account, onBypass, onSettings)
+        }
         Spacer(Modifier.height(14.dp))
         // Поиск — крупная кнопка на подложке; ниже — линия и вкладки.
         Box(
@@ -656,7 +725,15 @@ private fun NavRail(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.SpaceEvenly,
         ) {
-            Tab.entries.forEach { tab -> TabButton(vm, tab, Modifier.fillMaxWidth().height(96.dp), large = true) }
+            Tab.entries.forEach { tab -> TabButton(vm, tab, Modifier.fillMaxWidth().height(if (tv) 76.dp else 96.dp), large = true) }
+        }
+        if (tv) {
+            Box(Modifier.width(48.dp).height(2.dp).background(TubeTheme.colors.textTertiary.copy(alpha = 0.35f), Shapes.Pill))
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                BypassButton(bypass, onBypass, size = 44.dp, icon = 22.dp)
+                SettingsButton(account, onSettings, size = 44.dp, icon = 22.dp)
+            }
         }
     }
 }
@@ -766,7 +843,7 @@ private fun TabButton(vm: MainViewModel, tab: Tab, modifier: Modifier, large: Bo
 
 /** Низ: мини-плеер во всю ширину над панелью вкладок (как в YouTube); на планшете боком — только мини-плеер. */
 @Composable
-private fun BottomArea(vm: MainViewModel, state: com.tube.player.player.PlaybackState, hasMini: Boolean, rail: Boolean, onClose: () -> Unit) {
+private fun BottomArea(vm: MainViewModel, state: com.tube.player.player.PlaybackState, hasMini: Boolean, rail: Boolean, tv: Boolean, onClose: () -> Unit) {
     val colors = TubeTheme.colors
     val playback = vm.container.playback
     val progress = rememberProgress(if (hasMini) playback.player else null)
@@ -778,6 +855,7 @@ private fun BottomArea(vm: MainViewModel, state: com.tube.player.player.Playback
                 .fillMaxWidth()
                 .padding(end = if (rail) RailWidth else 0.dp)
                 .background(colors.background.copy(alpha = 0.97f))
+                .then(if (tv) Modifier.padding(start = TvSafe.Horizontal - 16.dp, bottom = TvSafe.Vertical) else Modifier)
                 .then(if (rail) Modifier.windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Bottom)) else Modifier),
         ) {
             AnimatedVisibility(
@@ -831,3 +909,6 @@ private fun BottomArea(vm: MainViewModel, state: com.tube.player.player.Playback
         }
     }
 }
+
+/** Перевести фокус в группу (первый элемент или запомненный); false — в группе нечего выбрать или её нет на экране. */
+fun FocusRequester.tryFocus(): Boolean = runCatching { requestFocus(FocusDirection.Enter) }.getOrDefault(false)

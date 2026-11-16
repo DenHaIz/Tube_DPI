@@ -1,3 +1,5 @@
+@file:OptIn(androidx.compose.ui.test.ExperimentalTestApi::class, androidx.compose.ui.ExperimentalComposeUiApi::class)
+
 package com.tube.player.screenshots
 
 import android.app.Application
@@ -14,6 +16,8 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.unit.dp
 import androidx.compose.foundation.background
 import androidx.compose.ui.draw.clip
@@ -143,15 +147,28 @@ class ScreenshotTest {
         amoled: Boolean = false,
         lang: AppLanguage = AppLanguage.Russian,
         sheet: Sheet = Sheet.None,
+        tv: Boolean = false,
+        fullscreen: Boolean = false,
         setup: (MainViewModel) -> Unit = {},
     ) {
         val vm = MainViewModel(app as Application)
         vm.preloadHome(HomeSection.ForYou, videos())
         setup(vm)
         compose.setContent {
-            CompositionLocalProvider(LocalLanguage provides lang) {
-                TubeTheme(darkTheme = dark, amoled = amoled, palette = TubePalette.Violet) { PlayerShell(vm, noActions, pip = false, fullscreen = false, initialSheet = sheet) }
+            // Телевизор: ввод с пульта — фокус виден (обводка), как на настоящем ТВ.
+            if (tv) {
+                val input = androidx.compose.ui.platform.LocalInputModeManager.current
+                androidx.compose.runtime.LaunchedEffect(Unit) { input.requestInputMode(androidx.compose.ui.input.InputMode.Keyboard) }
             }
+            CompositionLocalProvider(LocalLanguage provides lang, com.tube.player.ui.LocalTv provides tv) {
+                TubeTheme(darkTheme = dark, amoled = amoled, palette = TubePalette.Violet) { PlayerShell(vm, noActions, pip = false, fullscreen = fullscreen, initialSheet = sheet) }
+            }
+        }
+        if (tv) {
+            compose.waitForIdle()
+            compose.mainClock.advanceTimeBy(1500)
+            compose.waitForIdle()
+            return
         }
         // Системные панели как на настоящем устройстве: телефон — строка состояния 40dp и жестовая панель 16dp,
         // планшет — 24dp и 20dp (в dp, а не в пикселях: иначе на xhdpi-планшете сверху выходила лишняя пустота).
@@ -198,6 +215,58 @@ class ScreenshotTest {
             )
         }
         vm.playerExpanded = true
+    }
+
+    private fun tvKey(key: androidx.compose.ui.input.key.Key, times: Int = 1) = repeat(times) {
+        compose.onRoot().performKeyInput { pressKey(key) }
+        compose.mainClock.advanceTimeBy(300)
+        compose.waitForIdle()
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvHome() {
+        render(dark = true, tv = true)
+        tvKey(androidx.compose.ui.input.key.Key.DirectionDown)
+        tvKey(androidx.compose.ui.input.key.Key.DirectionRight)
+        compose.mainClock.advanceTimeBy(800)
+        shot("tv_home")
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvHomeLight() {
+        render(tv = true)
+        shot("tv_home_light")
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvVideoPage() {
+        render(dark = true, tv = true) { vm -> openVideo(vm) }
+        compose.mainClock.advanceTimeBy(1500)
+        compose.waitForIdle()
+        shot("tv_video_page")
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvPlayerControls() {
+        render(dark = true, tv = true, fullscreen = true) { vm -> openVideo(vm) }
+        compose.mainClock.advanceTimeBy(1500)
+        compose.waitForIdle()
+        tvKey(androidx.compose.ui.input.key.Key.DirectionDown)
+        tvKey(androidx.compose.ui.input.key.Key.DirectionDown)
+        compose.mainClock.advanceTimeBy(500)
+        shot("tv_player_controls")
+    }
+
+    @Test
+    @Config(qualifiers = "w960dp-h540dp-land-television-xhdpi")
+    fun tvSettings() {
+        render(dark = true, tv = true, sheet = Sheet.Settings)
+        tvKey(androidx.compose.ui.input.key.Key.DirectionDown, 2)
+        shot("tv_settings")
     }
 
     @Test

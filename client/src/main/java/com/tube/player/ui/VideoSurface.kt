@@ -37,6 +37,10 @@ fun VideoSurface(
     placeholder: List<String> = emptyList(),
     keepScreenOn: Boolean = false,
 ) {
+    if (LocalTv.current) {
+        TvVideoSurface(player, aspect, modifier, placeholder, keepScreenOn)
+        return
+    }
     var hasFrame by remember(player) { mutableStateOf(false) }
     val holder = remember(player) { SurfaceHolder(player) { hasFrame = true } }
     DisposableEffect(holder) { onDispose { holder.release() } }
@@ -51,6 +55,45 @@ fun VideoSurface(
             update = { it.keepScreenOn = keepScreenOn },
             modifier = Modifier.aspectRatio(aspect.coerceIn(0.3f, 4f)),
         )
+    }
+}
+
+/**
+ * Телевизор: видео на SurfaceView. Кадр уходит прямо в аппаратный слой экрана, без копии через GPU, как у
+ * TextureView, — слабые ТВ-приставки показывают 1080p60 без рывков. Цена — при переносе плеера (во весь экран
+ * и обратно) поверхность создаётся заново, на миг виден чёрный кадр; на пульте это незаметно.
+ * Обложка — поверх «окна» SurfaceView, пока нет первого кадра.
+ */
+@Composable
+private fun TvVideoSurface(player: Player, aspect: Float, modifier: Modifier, placeholder: List<String>, keepScreenOn: Boolean) {
+    var hasFrame by remember(player) { mutableStateOf(false) }
+    var view by remember { mutableStateOf<android.view.SurfaceView?>(null) }
+    DisposableEffect(player, view) {
+        val v = view
+        val listener = object : Player.Listener {
+            override fun onRenderedFirstFrame() {
+                hasFrame = true
+            }
+        }
+        player.addListener(listener)
+        if (v != null) player.setVideoSurfaceView(v)
+        onDispose {
+            player.removeListener(listener)
+            // Плеер уже на другой поверхности (мини-плеер, страница) — ничего не меняется.
+            if (v != null) player.clearVideoSurfaceView(v)
+        }
+    }
+    Box(modifier, contentAlignment = Alignment.Center) {
+        AndroidView(
+            factory = { context -> android.view.SurfaceView(context).also { view = it } },
+            update = { it.keepScreenOn = keepScreenOn },
+            modifier = Modifier.aspectRatio(aspect.coerceIn(0.3f, 4f)),
+        )
+        if (placeholder.isNotEmpty()) {
+            AnimatedVisibility(!hasFrame, Modifier.fillMaxSize(), enter = androidx.compose.animation.EnterTransition.None, exit = fadeOut(Anim.out())) {
+                NetImage(placeholder, Modifier.fillMaxSize(), ContentScale.Fit)
+            }
+        }
     }
 }
 
