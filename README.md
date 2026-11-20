@@ -20,6 +20,10 @@ YouTube / ReVanced / Morphe ─► TUN (VpnService, только выбранн�
 - **QUIC** по умолчанию запрещён (`byedpi -U`) — YouTube уходит на TCP.
 - Плитка в шторке, ярлык «YouTube через Tube», RU/EN, светлая/тёмная тема, стекло из Woody.
 
+### Android TV
+
+Tube Player работает и на Android TV / Google TV (Android 8+): тот же APK сам включает управление пультом — значок с баннером на главном экране ТВ, вкладки в боковой панели, подсветка выбранного элемента, видео сразу во весь экран (ОК — пауза, ←/→ — перемотка, удержание — быстрее, ↑/↓ — кнопки, «назад» — выход), кнопки медиа пульта. Для слабых приставок — вывод видео через SurfaceView и запасной декодер. Локальные ТВ-сборки — в `TV-versions/`.
+
 ## Модули
 
 | Модуль | Что внутри |
@@ -44,8 +48,8 @@ git submodule update --init --recursive
 .\gradlew.bat testDebugUnitTest                  # логика и переходы плеера (Robolectric)
 .\gradlew.bat :app:testDebugUnitTest -Pscreenshots   # скриншоты → app\build\outputs\roborazzi
 .\gradlew.bat :app:lintDebug :app:assembleRelease
-.\gradlew.bat :client:testDebugUnitTest -Pscreenshots   # скриншоты Tube Player
-.\gradlew.bat :client:lintDebug :client:assembleRelease
+.\gradlew.bat :client:testDebugUnitTest -Pscreenshots   # скриншоты Tube Player (и ТВ: tv_*)
+.\gradlew.bat :client:lintDebug :client:assembleRelease   # тот же APK — телефон, планшет и Android TV
 ```
 
 Подробности для продолжения работы — в [HANDOFF.md](HANDOFF.md).
