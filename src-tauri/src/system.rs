@@ -165,6 +165,82 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
+/// Тёмная ли тема приложений в Windows у пользователя, который сидит за компьютером.
+/// Читается раздел реестра владельца рабочего стола (процесс explorer): если в окне UAC ввели
+/// другую учётную запись администратора, HKCU процесса — чужой, и тема была бы не та.
+pub fn system_dark() -> bool {
+    const KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let light = desktop_user_sid()
+        .and_then(|sid| reg_dword(HKEY_USERS_ROOT, &format!(r"{sid}\{KEY}"), "AppsUseLightTheme"))
+        .or_else(|| reg_dword(HKEY_CURRENT_USER_ROOT, KEY, "AppsUseLightTheme"));
+    light == Some(0)
+}
+
+const HKEY_USERS_ROOT: isize = 0x8000_0003u32 as i32 as isize;
+const HKEY_CURRENT_USER_ROOT: isize = 0x8000_0001u32 as i32 as isize;
+
+fn reg_dword(root: isize, key: &str, value: &str) -> Option<u32> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_DWORD};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (k, v) = (wide(key), wide(value));
+    let mut data = 0u32;
+    let mut size = 4u32;
+    let r = unsafe {
+        RegGetValueW(root as HKEY, k.as_ptr(), v.as_ptr(), RRF_RT_REG_DWORD, std::ptr::null_mut(), &mut data as *mut u32 as *mut _, &mut size)
+    };
+    (r == 0).then_some(data)
+}
+
+/// SID владельца оболочки (explorer.exe) — один раз за запуск.
+fn desktop_user_sid() -> Option<String> {
+    static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    SID.get_or_init(|| unsafe { shell_sid() }).clone()
+}
+
+unsafe fn shell_sid() -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+
+    let hwnd = GetShellWindow();
+    if hwnd.is_null() {
+        return None;
+    }
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, &mut pid);
+    let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+    if process.is_null() {
+        return None;
+    }
+    let mut token: HANDLE = std::ptr::null_mut();
+    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+    CloseHandle(process);
+    if !opened {
+        return None;
+    }
+    let mut buf = vec![0u64; 64];
+    let mut len = 0u32;
+    let ok = GetTokenInformation(token, TokenUser, buf.as_mut_ptr() as *mut _, (buf.len() * 8) as u32, &mut len) != 0;
+    CloseHandle(token);
+    if !ok {
+        return None;
+    }
+    let user = &*(buf.as_ptr() as *const TOKEN_USER);
+    let mut str_sid: *mut u16 = std::ptr::null_mut();
+    if ConvertSidToStringSidW(user.User.Sid, &mut str_sid) == 0 {
+        return None;
+    }
+    let mut n = 0;
+    while *str_sid.add(n) != 0 {
+        n += 1;
+    }
+    let s = String::from_utf16_lossy(std::slice::from_raw_parts(str_sid, n));
+    LocalFree(str_sid as *mut _);
+    Some(s)
+}
+
 /// Запущен ли процесс с повышенными правами (токен TokenElevation).
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};

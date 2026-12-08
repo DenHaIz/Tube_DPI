@@ -21,12 +21,48 @@ const LOG_LINES: usize = 400;
 
 pub type Log = Arc<Mutex<VecDeque<String>>>;
 
+/// Копия журнала в файл (%APPDATA%\com.tube.dpi.desktop\tube-dpi.log, новый при каждом запуске):
+/// по нему разбираются сбои у пользователей, когда окно уже закрыто.
+static LOG_FILE: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
+static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+
+pub fn set_log_file(path: &Path) {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(f) = std::fs::File::create(path) {
+        let _ = LOG_FILE.set(Mutex::new(f));
+    }
+}
+
 pub fn push_log(log: &Log, line: impl Into<String>) {
+    let line = line.into();
+    if let Some(f) = LOG_FILE.get() {
+        use std::io::Write;
+        let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+        let _ = writeln!(f.lock().unwrap(), "[{t:8.1}] {line}");
+    }
     let mut l = log.lock().unwrap();
     if l.len() >= LOG_LINES {
         l.pop_front();
     }
-    l.push_back(line.into());
+    l.push_back(line);
+}
+
+/// Служебные строки winws2 при каждом запуске (~30 штук: версия, загрузка списков) — в журнал не пишутся.
+fn is_startup_noise(line: &str) -> bool {
+    const PREFIXES: [&str; 9] = [
+        "github version",
+        "we have ",
+        "Loading hostlist",
+        "Loading ipset",
+        "loading plain text list",
+        "Loaded ",
+        "LUA v",
+        "JIT:",
+        "windivert initialized",
+    ];
+    PREFIXES.iter().any(|p| line.starts_with(p))
 }
 
 pub struct Engine {
@@ -85,7 +121,7 @@ impl Engine {
             std::thread::spawn(move || {
                 for line in BufReader::new(out).lines().map_while(Result::ok) {
                     let line = line.trim_end().to_string();
-                    if !line.is_empty() {
+                    if !line.is_empty() && !is_startup_noise(&line) {
                         push_log(&log, line);
                     }
                 }

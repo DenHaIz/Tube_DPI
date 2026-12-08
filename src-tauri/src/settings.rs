@@ -21,11 +21,15 @@ pub struct Settings {
     pub tg_port: u16,
     pub tg_secret: String,
     pub check_updates: bool,
+    /// Ставить найденное обновление само (только установленная версия). По умолчанию выключено.
+    pub auto_update: bool,
     /// Последние удачные стратегии (новые первыми) — с них начинается подбор.
     pub good: Vec<String>,
     /// Время последнего провала стратегии (unix, с) — такие уходят в конец очереди на сутки.
     pub failed_at: HashMap<String, u64>,
     pub video_host: Option<String>,
+    /// Тема окна: system (как в Windows), light, dark или oled.
+    pub theme: String,
 }
 
 impl Default for Settings {
@@ -39,14 +43,31 @@ impl Default for Settings {
             tg_port: 1443,
             tg_secret: String::new(),
             check_updates: true,
+            auto_update: false,
             good: Vec::new(),
             failed_at: HashMap::new(),
             video_host: None,
+            theme: "system".into(),
         }
     }
 }
 
 impl Settings {
+    /// Оформление с учётом выбора пользователя: light, dark или oled («как в Windows» — light или dark).
+    pub fn look(&self) -> &'static str {
+        match self.theme.as_str() {
+            "oled" => "oled",
+            "dark" => "dark",
+            "light" => "light",
+            _ if crate::system::system_dark() => "dark",
+            _ => "light",
+        }
+    }
+
+    pub fn dark(&self) -> bool {
+        self.look() != "light"
+    }
+
     pub fn load(path: &Path) -> Self {
         std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
