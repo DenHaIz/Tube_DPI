@@ -12,3 +12,8 @@ tools/pixel.html
 /Tube-*.apk
 .toolchain
 /TubePlayer-*.apk
+
+# Ключи подписи релизов — никогда не в git
+keys/
+*.jks
+*.keystore

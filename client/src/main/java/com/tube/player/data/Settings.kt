@@ -36,6 +36,8 @@ data class PlayerSettings(
     val language: AppLanguage = AppLanguage.Russian,
     val bypass: BypassMode = BypassMode.Auto,
     val strategyId: String = Strategies.default.id,
+    /** Аргументы своей стратегии; пустые — не задана. */
+    val customArgs: String = "",
     val watchdog: Boolean = true,
     val qualityWifi: QualityCap = QualityCap.P1080,
     val qualityMobile: QualityCap = QualityCap.P480,
@@ -91,6 +93,7 @@ class SettingsRepository(private val context: Context) : StrategySettings, Updat
             language = enumOf(p[language], AppLanguage.Russian),
             bypass = enumOf(p[bypass], BypassMode.Auto),
             strategyId = p[strategy] ?: Strategies.default.id,
+            customArgs = p[customArgs].orEmpty(),
             watchdog = p[watchdog] ?: true,
             qualityWifi = enumOf(p[qualityWifi], QualityCap.P1080),
             qualityMobile = enumOf(p[qualityMobile], QualityCap.P480),

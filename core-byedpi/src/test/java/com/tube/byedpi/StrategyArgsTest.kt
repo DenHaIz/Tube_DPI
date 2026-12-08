@@ -26,8 +26,7 @@ class StrategyArgsTest {
     fun obsoleteStrategiesAreGone() {
         // QUIC к зарубежным адресам ТСПУ режет целиком, фейк www.google.com с августа 2026 узнаётся.
         assertTrue(Strategies.builtIn.none { it.args.trimStart().startsWith("-Ku") || "www_google_com" in it.args })
-        // С byedpi от 2026-12-03 ssl_err (-As) срабатывает только на плохой ServerHello — одиночный -As не нужен.
-        assertTrue(Strategies.builtIn.none { Regex("""(^|\s)-As(\s|$)""").containsMatchIn(it.args) })
+        // byedpi закреплён на версии от 2026-11-04: там ssl_err (-As) срабатывает и на FIN — на этом построены стратегии.
     }
 
     @Test

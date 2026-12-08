@@ -6,6 +6,7 @@ import com.tube.byedpi.Strategies
 import com.tube.byedpi.Strategy
 import com.tube.byedpi.StrategyScore
 import com.tube.byedpi.StrategyTester
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -19,6 +20,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.onTimeout
 import kotlinx.coroutines.selects.select
@@ -35,8 +37,10 @@ data class WatchdogStatus(val checkedAt: Long, val ok: Boolean)
  * Сторож работающего обхода:
  * - проверяет текущую стратегию через работающий прокси раз в [checkIntervalMs] — и сразу, когда приложение
  *   сообщает о сбоях в живом трафике ([trouble]: оборванные соединения, застрявшее видео);
- * - два провала подряд при живом интернете → замена: заранее проверенная запасная, иначе рабочие в этой сети
- *   (по 3 параллельно), иначе подбор в фоне, который включает первую сработавшую стратегию сразу;
+ * - провал → сразу повтор вместе с проверкой интернета и белого списка; второй провал при живом интернете → замена:
+ *   заранее проверенная запасная, иначе рабочие в этой сети (все разом, первая сработавшая), иначе подбор в фоне,
+ *   который включает первую сработавшую стратегию сразу;
+ * - стратегию, выбранную вручную ([pinned]), не меняет — только показывает итог проверки;
  * - пока всё хорошо, держит наготове запасную стратегию (проверяет её раз в [SPARE_TTL_MS]);
  * - при смене сети сразу подставляет стратегию, запомненную для новой сети.
  * Смена — через [onSwitch] (VPN перезапускает туннель, плеер — прокси; этот цикл при этом завершается).
@@ -56,6 +60,8 @@ class StrategyWatchdog(
     private val checkIntervalMs: Long = CHECK_INTERVAL_MS,
     /** Приложение без дела (свёрнуто, ничего не играет): плановые проверки пропускаются, сбои — по-прежнему будят. */
     private val idle: () -> Boolean = { false },
+    /** Стратегию выбрал пользователь: сторож её проверяет и показывает итог, но сам не меняет. */
+    private val pinned: () -> Boolean = { false },
     private val onSwitch: suspend (Strategy, SwitchReason) -> Unit,
 ) {
     /** Запасная стратегия: что, когда проверена и в какой сети. */
@@ -86,7 +92,6 @@ class StrategyWatchdog(
         val troubled = Channel<Unit>(Channel.CONFLATED)
         trouble?.let { flow -> launch { flow.collect { troubled.trySend(Unit) } } }
         var lastKey = network.current.value?.key
-        var failures = 0
         // Срок следующей проверки — абсолютный: сигналы о сбоях его не отодвигают.
         var deadline = System.currentTimeMillis() + firstCheckMs
         // До этого момента сигналы о сбоях не будят: нет интернета или замену только что искали.
@@ -118,7 +123,6 @@ class StrategyWatchdog(
             }
             if (key != lastKey) {
                 lastKey = key
-                failures = 0
                 quietUntil = 0
                 spareJob?.cancel()
                 spare = null
@@ -131,21 +135,27 @@ class StrategyWatchdog(
                 }
             }
 
-            var checks = checkCurrent(results.of(key)?.videoHost)
-            // Ссылка на видеопоток устарела (4xx) — не верим этой проверке: без неё ещё раз.
-            if (checks.any { it.error?.startsWith("stale link") == true }) {
-                autoPick.plan.invalidate()
-                checks = checkCurrent(results.of(key)?.videoHost)
+            var checks = check(key)
+            var ok = passed(checks)
+            var online = true
+            var whitelisted = false
+            if (!ok) {
+                // Сразу второй раз — и одновременно проверка интернета и белого списка (раньше по очереди: +10 с).
+                coroutineScope {
+                    val again = async { kotlinx.coroutines.delay(RECHECK_MS); check(key) }
+                    val internet = async { internetAvailable() }
+                    val white = async { autoPick.checkWhitelist() }
+                    checks = again.await()
+                    ok = passed(checks)
+                    online = internet.await()
+                    whitelisted = white.await()
+                }
             }
             lastCheckAt = System.currentTimeMillis()
             deadline = lastCheckAt + checkIntervalMs
-            // Провал — обрыв, ошибка соединения или замирание (меньше SLOW_OK_BYTES); медленная, но идущая загрузка —
-            // не повод менять стратегию (слабая сеть, видео в 1080p забивает канал).
-            val ok = checks.all { it.ok || it.bytes >= SLOW_OK_BYTES }
             onStatus(WatchdogStatus(lastCheckAt, ok))
             if (ok) {
                 autoPick.clearWhitelist()
-                failures = 0
                 quietUntil = 0
                 results.update(key) {
                     // Рабочая стратегия запоминается для сети, если там ещё ничего не выбрано.
@@ -154,27 +164,27 @@ class StrategyWatchdog(
                 refreshSpare(this, key)
                 continue
             }
-            if (!internetAvailable()) {
+            if (!online) {
                 // Интернета нет вовсе — менять нечего; появится — сработает смена сети или следующая проверка.
                 deadline = System.currentTimeMillis() + OFFLINE_RECHECK_MS
                 quietUntil = deadline
                 continue
             }
             // Белый список: стратегия не виновата — не помечать её и не искать замену, проверять снова через 2 мин.
-            if (autoPick.checkWhitelist()) {
-                failures = 0
+            if (whitelisted) {
                 deadline = System.currentTimeMillis() + WHITELIST_RECHECK_MS
                 quietUntil = deadline
-                continue
-            }
-            failures++
-            if (failures < 2) {
-                deadline = System.currentTimeMillis() + RECHECK_MS
                 continue
             }
             // Стратегия не работает — запоминаем это, чтобы она не стояла в «рабочих» первой.
             settings.resolveStrategy(currentId)?.let { current ->
                 results.update(key) { it.copy(scores = it.scores + (currentId to StrategyScore(current, checks)), lastGood = it.lastGood - currentId) }
+            }
+            // Стратегию выбрали вручную — не перебивать выбор: показать провал и проверить позже.
+            if (pinned()) {
+                deadline = System.currentTimeMillis() + PINNED_RECHECK_MS
+                quietUntil = deadline
+                continue
             }
             spareJob?.cancel()
             val replacement = findReplacement(key)
@@ -188,6 +198,17 @@ class StrategyWatchdog(
             deadline = System.currentTimeMillis() + autoPick.backoffMs
             quietUntil = deadline
         }
+    }
+
+    /** Провал — обрыв, ошибка соединения или замирание (меньше [SLOW_OK_BYTES]); медленная, но идущая загрузка — нет. */
+    private fun passed(checks: List<ProbeResult>) = checks.isNotEmpty() && checks.all { it.ok || it.bytes >= SLOW_OK_BYTES }
+
+    /** Проверка текущей стратегии; ссылка на видеопоток устарела (4xx) — не верим, ещё раз без неё. */
+    private suspend fun check(key: String): List<ProbeResult> {
+        val checks = checkCurrent(results.of(key)?.videoHost)
+        if (checks.none { it.error?.startsWith("stale link") == true }) return checks
+        autoPick.plan.invalidate()
+        return checkCurrent(results.of(key)?.videoHost)
     }
 
     private enum class Wake { Network, Trouble, Timer }
@@ -217,19 +238,20 @@ class StrategyWatchdog(
             .filter { it.id != currentId }
             .take(MAX_CANDIDATES)
         if (known.isEmpty()) return null
+        // Все сразу (по [PARALLEL]): первая сработавшая побеждает, остальные гасятся — не ждать медленных по порядку.
         val gate = Semaphore(PARALLEL)
         return coroutineScope {
-            val tests = known.map { candidate -> async { gate.withPermit { candidate to autoPick.testOne(candidate) } } }
-            var found: Strategy? = null
-            for (t in tests) {
-                val (candidate, score) = t.await()
-                if (score.works) {
-                    found = candidate
-                    break
-                }
+            val winner = CompletableDeferred<Strategy?>()
+            val tests = known.map { candidate ->
+                launch { if (gate.withPermit { autoPick.testOne(candidate) }.works) winner.complete(candidate) }
             }
+            launch {
+                tests.joinAll()
+                winner.complete(null)
+            }
+            val found = winner.await()
             // Остальные проверки не нужны; их byedpi гасится сразу (см. StrategyTester.testOne).
-            tests.forEach { it.cancel() }
+            coroutineContext.cancelChildren()
             found
         }
     }
@@ -278,7 +300,8 @@ class StrategyWatchdog(
         // Первая проверка вскоре после включения: нерабочая стратегия заменяется за полминуты, а не за полторы минуты.
         const val FIRST_CHECK_MS = 15_000L
         const val CHECK_INTERVAL_MS = 10 * 60_000L
-        private const val RECHECK_MS = 4_000L
+        private const val RECHECK_MS = 1_500L
+        private const val PINNED_RECHECK_MS = 60_000L
         private const val OFFLINE_RECHECK_MS = 60_000L
         private const val WHITELIST_RECHECK_MS = 2 * 60_000L
         private const val TROUBLE_GAP_MS = 20_000L
@@ -292,7 +315,7 @@ class StrategyWatchdog(
         private const val SPARE_TRUST_MS = 15 * 60_000L
         private const val WORKING_MAX_AGE_MS = 3 * 24 * 60 * 60_000L
         private const val MAX_CANDIDATES = 6
-        private const val PARALLEL = 3
+        private const val PARALLEL = 4
         private val ControlProbes = listOf("ya.ru" to "/", "www.gstatic.com" to "/generate_204")
     }
 }

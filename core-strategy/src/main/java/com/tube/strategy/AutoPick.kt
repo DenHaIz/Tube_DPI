@@ -157,7 +157,9 @@ class AutoPick(
         val tester = tester()
         _progress.value = TestProgress(running = true, total = candidates.size, background = background)
         try {
-            if (checkWhitelist()) {
+            // Белый список: фоновый подбор не гоняет сотню стратегий впустую. Подбор кнопкой проверяет всё равно —
+            // признак может ошибиться (оператор режет именно эти зарубежные адреса), а пользователь просил проверить.
+            if (checkWhitelist() && background) {
                 log.value = listOf("network: $key", "whitelist mode: domestic sites reachable, foreign addresses are not — no strategy can help")
                 return emptyList()
             }

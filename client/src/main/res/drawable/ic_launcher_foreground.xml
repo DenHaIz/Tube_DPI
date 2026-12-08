@@ -1,8 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Логотип Tube Player: скруглённая кнопка «play» с плавным нежно-фиолетовым переходом и бежевой окантовкой.
+<!-- Логотип Tube Player: скруглённая кнопка «play» нежно-фиолетовой заливкой (без перехода) и бежевой окантовкой.
      Окантовка рисуется под заливкой — внутренние углы остаются такими же круглыми, как внешние. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="108dp"
     android:height="108dp"
     android:viewportWidth="108"
@@ -13,18 +12,7 @@
         android:strokeColor="#FFE6D3B3"
         android:strokeLineJoin="round"
         android:strokeWidth="7" />
-    <path android:pathData="M40,43 L40,65 Q40,76 49.52,70.49 L68.48,59.51 Q78,54 68.48,48.49 L49.52,37.51 Q40,32 40,43 Z">
-        <aapt:attr name="android:fillColor">
-            <gradient
-                android:endX="74"
-                android:endY="74"
-                android:startX="40"
-                android:startY="34"
-                android:type="linear">
-                <item android:color="#FFE9DEFF" android:offset="0" />
-                <item android:color="#FFBCA4F7" android:offset="0.5" />
-                <item android:color="#FF8F72E3" android:offset="1" />
-            </gradient>
-        </aapt:attr>
-    </path>
+    <path
+        android:fillColor="#FFBCA4F7"
+        android:pathData="M40,43 L40,65 Q40,76 49.52,70.49 L68.48,59.51 Q78,54 68.48,48.49 L49.52,37.51 Q40,32 40,43 Z" />
 </vector>

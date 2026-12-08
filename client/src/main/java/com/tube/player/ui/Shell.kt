@@ -65,7 +65,6 @@ import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.focusRestorer
 import androidx.compose.ui.focus.onFocusChanged
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.SolidColor
@@ -397,12 +396,26 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                         NetworkKind.Other -> lang.pick("Сеть", "Network")
                     }
                 }
+                // Все стратегии для выбора вручную: встроенные, набор ByeByeDPI и своя (если задана).
+                val strategies = androidx.compose.runtime.remember(settings.customArgs) {
+                    com.tube.byedpi.Strategies.candidates(blockUdp = true) +
+                        listOfNotNull(com.tube.strategy.StrategySettings.customStrategy(settings.customArgs))
+                }
+                val enabled = settings.bypass == com.tube.player.data.BypassMode.Auto
                 BypassSheet(
-                    bypass, progress, all[network?.key], label, settings.watchdog,
+                    bypass, enabled, progress, all[network?.key], strategies, label, settings.watchdog,
+                    onEnabled = { on -> vm.settingsAction { setBypass(if (on) com.tube.player.data.BypassMode.Auto else com.tube.player.data.BypassMode.Off) } },
                     onPick = { container.bypass.pick() }, onCancel = { container.bypass.cancelPick() },
-                    onChoose = { id -> vm.settingsAction { container.bypass.choose(id) } },
+                    onChoose = { id ->
+                        vm.settingsAction {
+                            container.bypass.choose(id)
+                            // Выбор при выключенном обходе включает его — сразу с этой стратегией.
+                            if (!enabled) setBypass(com.tube.player.data.BypassMode.Auto)
+                        }
+                    },
                     onWatchdog = { v -> vm.settingsAction { setWatchdog(v) } },
                     onRestart = { container.bypass.restart() },
+                    onUnpin = { container.bypass.unpin() },
                 )
             }
             GlassSheet(sheet == Sheet.Quality, close, solid = true, dockToSide = true) {
@@ -450,7 +463,7 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
     }
 }
 
-/** Логотип: скруглённая кнопка «play» с плавным нежно-фиолетовым переходом и бежевой окантовкой (как значок приложения). */
+/** Логотип: скруглённая кнопка «play» с нежно-фиолетовой заливкой и бежевой окантовкой (как значок приложения). */
 @Composable
 fun Logo(size: Dp, modifier: Modifier = Modifier) {
     Canvas(modifier.size(size)) {
@@ -469,14 +482,7 @@ fun Logo(size: Dp, modifier: Modifier = Modifier) {
             close()
         }
         drawPath(path, Color(0xFFE6D3B3), style = Stroke(width = 7f * k, join = StrokeJoin.Round))
-        drawPath(
-            path,
-            Brush.linearGradient(
-                0f to Color(0xFFE9DEFF), 0.5f to Color(0xFFBCA4F7), 1f to Color(0xFF8F72E3),
-                start = androidx.compose.ui.geometry.Offset(x(40f), y(32f)),
-                end = androidx.compose.ui.geometry.Offset(x(76f), y(74f)),
-            ),
-        )
+        drawPath(path, Color(0xFFBCA4F7))
     }
 }
 

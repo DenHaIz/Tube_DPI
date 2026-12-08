@@ -174,12 +174,14 @@ class UpdateChecker(private val context: Context, private val source: UpdateSour
         val installed = signatures(installedInfo(pm))
         // Часть прошивок не отдаёт signingInfo архива — тогда старый способ (подписи v1/v2 тем же сертификатом).
         @Suppress("DEPRECATION")
-        val incoming = signatures(archive).ifEmpty {
+        val incoming = history(archive).ifEmpty {
             pm.getPackageArchiveInfo(file.absolutePath, PackageManager.GET_SIGNATURES)?.signatures.orEmpty().map { it.toCharsString() }.toSet()
         }
         // Без подписи или с чужой — не ставим (если подпись установленного неизвестна, решит установщик Android).
         if (incoming.isEmpty()) error("unsigned")
-        if (installed.isNotEmpty() && installed != incoming) error("signature mismatch")
+        // Новый ключ с цепочкой (APK Signature Scheme v3): в истории ключей нового APK есть ключ установленного —
+        // Android такое обновление ставит, значит, и мы. Иначе — только тот же ключ.
+        if (installed.isNotEmpty() && !incoming.containsAll(installed)) error("signature mismatch")
     }
 
     @Suppress("DEPRECATION")
@@ -196,6 +198,18 @@ class UpdateChecker(private val context: Context, private val source: UpdateSour
     @Suppress("DEPRECATION")
     private fun signatures(info: PackageInfo?): Set<String> {
         val list = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) info?.signingInfo?.apkContentsSigners else info?.signatures
+        return list.orEmpty().map { it.toCharsString() }.toSet()
+    }
+
+    /**
+     * Ключи APK вместе с прошлыми (цепочка смены ключа v3): текущий и все, что передали ему права.
+     * Без цепочки — то же, что [signatures].
+     */
+    @Suppress("DEPRECATION")
+    private fun history(info: PackageInfo?): Set<String> {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) return signatures(info)
+        val signing = info?.signingInfo ?: return emptySet()
+        val list = if (signing.hasMultipleSigners()) signing.apkContentsSigners else signing.signingCertificateHistory
         return list.orEmpty().map { it.toCharsString() }.toSet()
     }
 

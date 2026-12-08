@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -212,119 +213,207 @@ fun SettingsSheet(
     }
 }
 
-/** Обход: состояние, стратегия, подбор и рабочие стратегии этой сети. */
+/** Какие стратегии показывать в листе обхода. */
+enum class StrategyFilter { Working, All }
+
+/** Последняя работавшая стратегия — пока прокси перезапускается, карточка показывает её и не меняет высоту. */
+private class LastStrategy {
+    var value: com.tube.byedpi.Strategy? = null
+}
+
+/**
+ * Обход: общий выключатель, состояние, подбор, сторож и все стратегии с итогами в этой сети — выбрать любую
+ * можно прямо здесь. Лист всегда во всю высоту, а у карточек постоянная высота: при смене стратегии он не скачет.
+ */
 @Composable
 fun BypassSheet(
     status: BypassStatus,
+    enabled: Boolean,
     progress: TestProgress,
     results: NetworkResults?,
+    strategies: List<com.tube.byedpi.Strategy>,
     networkLabel: String?,
     watchdog: Boolean,
+    onEnabled: (Boolean) -> Unit,
     onPick: () -> Unit,
     onCancel: () -> Unit,
     onChoose: (String) -> Unit,
     onWatchdog: (Boolean) -> Unit,
     onRestart: () -> Unit,
+    onUnpin: () -> Unit,
 ) {
     val colors = TubeTheme.colors
     val lang = LocalLanguage.current
-    Column(Modifier.verticalScroll(rememberScrollState()).padding(horizontal = 16.dp).padding(bottom = 16.dp), verticalArrangement = Arrangement.spacedBy(12.dp), horizontalAlignment = Alignment.Start) {
-        SheetTitle(tr("Обход блокировок", "Unblocking"), networkLabel)
-        val (dot, title, subtitle) = when (status) {
-            BypassStatus.Off -> Triple(colors.textTertiary, tr("Выключен", "Off"), tr("Соединения напрямую", "Direct connections"))
-            BypassStatus.Starting -> Triple(colors.warning, tr("Запускается", "Starting"), null)
-            is BypassStatus.Failed -> Triple(colors.danger, tr("Ошибка", "Error"), status.message)
-            is BypassStatus.Running -> if (status.whitelisted) Triple(
-                colors.danger,
-                tr("Белый список", "Whitelist mode"),
-                tr(
-                    "Сеть пропускает только разрешённые российские сайты — до YouTube не доходит ни один пакет, обход тут бессилен. " +
-                        "Поможет Wi-Fi или VPN с внешним сервером. Проверяю каждые 2 минуты и включусь сам, когда ограничение снимут.",
-                    "The network only lets through approved Russian sites — no packet reaches YouTube, so unblocking can't help. " +
-                        "Use Wi-Fi or a VPN with an external server. Re-checking every 2 minutes; will resume by itself once lifted.",
-                ),
-            ) else Triple(
-                when {
-                    status.appOk == false -> colors.danger
-                    status.check?.ok == false -> colors.warning
-                    status.check?.ok == true || status.appOk == true -> colors.success
-                    else -> colors.accent
-                },
-                status.strategy.name,
-                when {
-                    status.appOk == false -> tr("Приложение не достучалось до YouTube: ", "The app couldn't reach YouTube: ") + status.appError.orEmpty()
-                    status.check?.ok == false -> tr("Проверка не прошла — ищу замену", "Check failed — looking for another")
-                    status.appOk == true -> tr("YouTube доступен", "YouTube reachable")
-                    else -> tr("Проверяю…", "Checking…")
-                },
-            )
-        }
-        SettingsCard(tr("Сейчас", "Now")) {
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    StatusDot(dot)
-                    Spacer(Modifier.size(8.dp))
-                    Text(title, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
-                }
-                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 6)
-                if (status is BypassStatus.Running && !status.whitelisted) {
-                    val description = Strategies.byId(status.strategy.id)?.let { lang.pick(it.descriptionRu, it.descriptionEn) }
-                    if (!description.isNullOrBlank()) Text(description, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, modifier = Modifier.padding(top = 4.dp))
-                }
-                if (status is BypassStatus.Failed) {
-                    Spacer(Modifier.height(8.dp))
-                    PillButton(tr("Перезапустить", "Restart"), onClick = onRestart, compact = true)
-                }
+    val last = remember { LastStrategy() }
+    if (status is BypassStatus.Running) last.value = status.strategy
+    var filter by androidx.compose.runtime.saveable.rememberSaveable { androidx.compose.runtime.mutableStateOf(StrategyFilter.Working) }
+    val current = (status as? BypassStatus.Running)?.strategy?.id ?: if (status == BypassStatus.Starting) last.value?.id else null
+    val scores = results?.scores.orEmpty()
+    val shown = when (filter) {
+        StrategyFilter.All -> strategies
+        // Порядок — как в общем списке, а не по скорости: строки не прыгают, пока идёт подбор.
+        StrategyFilter.Working -> strategies.filter { scores[it.id]?.works == true || it.id == current }
+    }
+    androidx.compose.foundation.lazy.LazyColumn(
+        Modifier.fillMaxSize(),
+        contentPadding = androidx.compose.foundation.layout.PaddingValues(start = 16.dp, end = 16.dp, bottom = 16.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+    ) {
+        item(key = "title") { SheetTitle(tr("Обход блокировок", "Unblocking"), networkLabel) }
+        item(key = "switch") {
+            Column(Modifier.fillMaxWidth().background(colors.card, androidx.compose.foundation.shape.RoundedCornerShape(16.dp)).padding(horizontal = 16.dp, vertical = 14.dp)) {
+                ToggleRow(
+                    tr("Обход", "Unblocking"),
+                    if (enabled) tr("Свой byedpi внутри плеера, VPN не нужен", "Own byedpi inside the player, no VPN needed")
+                    else tr("Выключен — соединения напрямую", "Off — direct connections"),
+                    enabled, onChange = onEnabled,
+                )
             }
         }
-        SettingsCard(tr("Подбор", "Auto-pick")) {
-            Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
-                if (progress.running) {
-                    Text(tr("Проверено ${progress.done} из ${progress.total}", "Tested ${progress.done} of ${progress.total}"), style = MaterialTheme.typography.titleMedium, color = colors.textPrimary)
-                    Spacer(Modifier.height(8.dp))
-                    LinearProgressIndicator(
-                        progress = { if (progress.total > 0) progress.done.toFloat() / progress.total else 0f },
-                        color = colors.accent, trackColor = colors.chip,
-                        modifier = Modifier.fillMaxWidth().height(6.dp),
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    PillButton(tr("Стоп", "Stop"), onClick = onCancel, compact = true, color = colors.danger)
-                } else {
-                    Text(
-                        tr("Проверю ~100 стратегий на узлах YouTube и включу лучшую", "Tests ~100 strategies against YouTube and enables the best"),
-                        style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary,
-                    )
-                    Spacer(Modifier.height(10.dp))
-                    PillButton(tr("Подобрать", "Find best"), onClick = onPick, icon = TubeIcons.Bolt, filled = true)
-                }
-                Spacer(Modifier.height(12.dp))
-                ToggleRow(tr("Сторож", "Watchdog"), tr("Проверяет обход и сам меняет стратегию", "Checks and switches strategy by itself"), watchdog, onChange = onWatchdog)
-            }
-        }
-        val working = results?.working.orEmpty().take(10)
-        if (working.isNotEmpty()) {
-            SettingsCard(tr("Работают в этой сети", "Working on this network")) {
-                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    val current = (status as? BypassStatus.Running)?.strategy?.id
-                    working.forEach { score ->
-                        val active = score.strategy.id == current
-                        Row(
-                            Modifier
-                                .fillMaxWidth()
-                                .bouncyClickable(pressedScale = 0.98f) { onChoose(score.strategy.id) }
-                                .background(if (active) colors.accent.copy(alpha = 0.16f) else Color.Transparent, Shapes.Chip)
-                                .padding(horizontal = 12.dp, vertical = 10.dp),
-                            horizontalArrangement = Arrangement.Start,
-                            verticalAlignment = Alignment.CenterVertically,
-                        ) {
-                            Text(score.strategy.name, style = MaterialTheme.typography.titleMedium, color = if (active) colors.accent else colors.textPrimary)
-                            Spacer(Modifier.size(10.dp))
-                            Text("${score.avgMillis} " + tr("мс", "ms"), style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary)
+        item(key = "status") { BypassStatusCard(status, last.value, onRestart) }
+        item(key = "pick") {
+            SettingsCard(tr("Подбор", "Auto-pick")) {
+                Row(Modifier.fillMaxWidth().height(64.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        if (progress.running) {
+                            Text(tr("Проверено ${progress.done} из ${progress.total}", "Tested ${progress.done} of ${progress.total}"), style = MaterialTheme.typography.titleMedium, color = colors.textPrimary, maxLines = 1)
+                            Spacer(Modifier.height(8.dp))
+                            LinearProgressIndicator(
+                                progress = { if (progress.total > 0) progress.done.toFloat() / progress.total else 0f },
+                                color = colors.accent, trackColor = colors.chip,
+                                modifier = Modifier.fillMaxWidth().height(6.dp),
+                            )
+                        } else {
+                            Text(
+                                tr("Проверю все стратегии и включу лучшую", "Tests every strategy and enables the best"),
+                                style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 2,
+                            )
                         }
                     }
+                    Spacer(Modifier.size(12.dp))
+                    if (progress.running) {
+                        PillButton(tr("Стоп", "Stop"), onClick = onCancel, compact = true, color = colors.danger)
+                    } else {
+                        PillButton(tr("Подобрать", "Find best"), onClick = onPick, icon = TubeIcons.Bolt, filled = true, compact = true)
+                    }
+                }
+                Spacer(Modifier.height(8.dp))
+                ToggleRow(
+                    tr("Сторож", "Watchdog"),
+                    tr("Проверяет обход и сам меняет стратегию; выбранную вручную не трогает", "Checks and switches strategy by itself; leaves a manual choice alone"),
+                    watchdog, onChange = onWatchdog,
+                )
+                if ((status as? BypassStatus.Running)?.pinned == true) {
+                    Spacer(Modifier.height(8.dp))
+                    PillButton(tr("Вернуть выбор сторожу", "Let the watchdog choose"), onClick = onUnpin, compact = true)
                 }
             }
         }
+        item(key = "header") {
+            Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(tr("Стратегии", "Strategies"), style = MaterialTheme.typography.titleMedium, color = colors.accent, modifier = Modifier.padding(start = 4.dp))
+                Segmented(StrategyFilter.entries, filter, {
+                    when (it) {
+                        StrategyFilter.Working -> tr("Рабочие", "Working")
+                        StrategyFilter.All -> tr("Все", "All") + " · ${strategies.size}"
+                    }
+                }, { filter = it })
+            }
+        }
+        if (shown.isEmpty()) {
+            item(key = "empty") {
+                Text(
+                    tr("В этой сети ещё ничего не проверено. Нажмите «Подобрать» или выберите стратегию во «Всех».", "Nothing tested on this network yet. Tap “Find best” or choose one under “All”."),
+                    style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 8.dp),
+                )
+            }
+        }
+        items(shown.size, key = { "s_" + shown[it].id }) { i ->
+            val strategy = shown[i]
+            // У строк набора ByeByeDPI описание одно на всех — не показываем.
+            val description = if (strategy.id.startsWith("bbd_")) null else lang.pick(strategy.descriptionRu, strategy.descriptionEn)
+            StrategyRow(strategy, scores[strategy.id], active = strategy.id == current, description = description) {
+                if (strategy.id != current) onChoose(strategy.id)
+            }
+        }
+    }
+}
+
+/** Состояние обхода: высота постоянная (место под две строки пояснения есть всегда). */
+@Composable
+private fun BypassStatusCard(status: BypassStatus, last: com.tube.byedpi.Strategy?, onRestart: () -> Unit) {
+    val colors = TubeTheme.colors
+    val (dot, title, subtitle) = when (status) {
+        BypassStatus.Off -> Triple(colors.textTertiary, tr("Выключен", "Off"), tr("Соединения напрямую", "Direct connections"))
+        BypassStatus.Starting -> Triple(colors.warning, last?.name ?: tr("Запускается", "Starting"), tr("Запускаю…", "Starting…"))
+        is BypassStatus.Failed -> Triple(colors.danger, tr("Ошибка", "Error"), status.message)
+        is BypassStatus.Running -> if (status.whitelisted) Triple(
+            colors.danger,
+            tr("Белый список", "Whitelist mode"),
+            tr(
+                "Сеть пропускает только разрешённые российские сайты — обход тут бессилен. Поможет Wi-Fi или VPN. Проверяю каждые 2 минуты.",
+                "The network only lets through approved Russian sites — unblocking can't help. Use Wi-Fi or a VPN. Re-checking every 2 minutes.",
+            ),
+        ) else Triple(
+            when {
+                status.appOk == false -> colors.danger
+                status.check?.ok == false -> if (status.pinned) colors.danger else colors.warning
+                status.check?.ok == true || status.appOk == true -> colors.success
+                else -> colors.accent
+            },
+            status.strategy.name,
+            when {
+                status.appOk == false -> tr("Приложение не достучалось до YouTube: ", "The app couldn't reach YouTube: ") + status.appError.orEmpty()
+                status.check?.ok == false && status.pinned -> tr("Не работает в этой сети — выберите другую", "Doesn't work on this network — choose another")
+                status.check?.ok == false -> tr("Проверка не прошла — ищу замену", "Check failed — looking for another")
+                status.appOk == true -> tr("YouTube доступен", "YouTube reachable") + if (status.pinned) tr(" · выбрана вручную", " · chosen manually") else ""
+                else -> tr("Проверяю…", "Checking…")
+            },
+        )
+    }
+    SettingsCard(tr("Сейчас", "Now")) {
+        Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.Start) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                StatusDot(dot)
+                Spacer(Modifier.size(8.dp))
+                Text(title, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+            Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, minLines = 2, maxLines = 3, overflow = TextOverflow.Ellipsis)
+            if (status is BypassStatus.Failed) {
+                Spacer(Modifier.height(8.dp))
+                PillButton(tr("Перезапустить", "Restart"), onClick = onRestart, compact = true)
+            }
+        }
+    }
+}
+
+/** Строка стратегии: название, пояснение и итог в этой сети (скорость, «не работает» или «не проверена»). */
+@Composable
+private fun StrategyRow(strategy: com.tube.byedpi.Strategy, score: com.tube.byedpi.StrategyScore?, active: Boolean, description: String?, onClick: () -> Unit) {
+    val colors = TubeTheme.colors
+    val (verdict, verdictColor) = when {
+        score == null -> tr("не проверена", "not tested") to colors.textTertiary
+        score.works -> "${score.avgMillis} " + tr("мс", "ms") to colors.success
+        score.partial -> tr("через раз", "unstable") to colors.warning
+        else -> tr("не работает", "fails") to colors.danger
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .bouncyClickable(pressedScale = 0.98f, onClick = onClick)
+            .background(if (active) colors.accent.copy(alpha = 0.16f) else colors.card, Shapes.Chip)
+            .padding(horizontal = 14.dp, vertical = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(strategy.name, style = MaterialTheme.typography.titleMedium, color = if (active) colors.accent else colors.textPrimary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            if (!description.isNullOrBlank()) {
+                Text(description, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+        Spacer(Modifier.size(10.dp))
+        Text(if (active) tr("сейчас", "now") + " · " + verdict else verdict, style = MaterialTheme.typography.bodyMedium, color = if (active && score == null) colors.accent else verdictColor, maxLines = 1)
     }
 }
 

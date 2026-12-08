@@ -37,13 +37,13 @@ object Strategies {
         ),
         Strategy(
             "disorder_md5", "DISORDER MD5",
-            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -At,r,s -d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -S -a1",
+            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -As -d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -S -a1",
             "Перемешивание вокруг SNI + MD5-подпись фейков. ТТК, Ростелеком, Tele2",
             "Shuffling around the SNI plus MD5-signed fakes. TTK, Rostelecom, Tele2",
         ),
         Strategy(
             "disorder_tlsrec", "DISORDER TLSREC",
-            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1",
+            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -As",
             "Перемешивание и деление TLS-записи. Ростелеком, август 2026",
             "Shuffling plus TLS record split. Rostelecom, August 2026",
         ),
@@ -67,7 +67,7 @@ object Strategies {
         ),
         Strategy(
             "ttk", "TTK",
-            "-o1 -d1 -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -r1+s -S -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -S -a1",
+            "-o1 -d1 -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -r1+s -S -a1 -As -s1 -d1 -s5+s -s10+s -s15+s -s20+s -S -a1",
             "Три ступени с MD5-подписью фейков. ТТК",
             "Three tiers with MD5-signed fakes. TTK",
         ),
@@ -79,7 +79,7 @@ object Strategies {
         ),
         Strategy(
             "ntc_combo", "NTC COMBO",
-            "-Kt,h -H:\"googlevideo.com youtu.be ytimg.com youtubei.googleapis.com\" -d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1 -An -s1 -q1 -a1 -Y -Ar -a1 -s5 -o2 -At -f-1 -r1+s -a1 -At,r,s -s1 -o1+s -s-1 -a1 -An",
+            "-Kt,h -H:\"googlevideo.com youtu.be ytimg.com youtubei.googleapis.com\" -d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1 -An -s1 -q1 -a1 -Y -Ar -a1 -s5 -o2 -At -f-1 -r1+s -a1 -As -s1 -o1+s -s-1 -a1 -An",
             "Многоступенчатая схема с ntc.party для Android",
             "Multi-tier scheme from ntc.party for Android",
         ),
@@ -164,13 +164,13 @@ object Strategies {
         ),
         Strategy(
             "fake_ttl_auto", "FAKE TTL AUTO",
-            "-d1 -f-1 -n $SNI -Qr -t8 -r1+s -a1 -At,r,s -d1 -f-1 -n $SNI -Qr -t5 -r1+s -a1 -At,r,s -d1 -f-1 -n $SNI -Qr -t3 -r1+s -a1",
+            "-d1 -f-1 -n $SNI -Qr -t8 -r1+s -a1 -At,s -d1 -f-1 -n $SNI -Qr -t5 -r1+s -a1 -At,s -d1 -f-1 -n $SNI -Qr -t3 -r1+s -a1",
             "Фейк с TTL 8, 5, 3: подошедший запоминается для каждого адреса",
             "Fake with TTL 8, 5, 3: the one that works is remembered per address",
         ),
         Strategy(
             "orig_ttl_auto", "FAKE ORIG TTL AUTO",
-            "-d1 -f-1 -Qo -n $SNI -t7 -a1 -At,r,s -d1 -f-1 -Qo -n $SNI -t4 -a1 -At,r,s -d1 -f-1 -Qo -n $SNI -t2 -a1",
+            "-d1 -f-1 -Qo -n $SNI -t7 -a1 -At,s -d1 -f-1 -Qo -n $SNI -t4 -a1 -At,s -d1 -f-1 -Qo -n $SNI -t2 -a1",
             "Копия ClientHello с TTL 7, 4, 2 и запоминанием",
             "ClientHello copy with TTL 7, 4, 2, remembered per address",
         ),

@@ -38,6 +38,8 @@ sealed interface BypassStatus {
         val appError: String? = null,
         /** Сеть в режиме белого списка ([com.tube.byedpi.Whitelist]): YouTube недоступен никакой стратегией. */
         val whitelisted: Boolean = false,
+        /** Выбрана вручную: сторож её не меняет, только проверяет. */
+        val pinned: Boolean = false,
     ) : BypassStatus
     data class Failed(val message: String) : BypassStatus
 }
@@ -216,7 +218,7 @@ class BypassController(
             return@withLock
         }
         failedStarts = 0
-        _status.value = BypassStatus.Running(strategy, endpoint.port)
+        _status.value = BypassStatus.Running(strategy, endpoint.port, pinned = pinned)
         appCheck?.cancel()
         appCheck = scope.launch { checkAppPath(endpoint.port) }
         liveness = scope.launch { watchProcess(strategy, endpoint.port) }
@@ -232,6 +234,7 @@ class BypassController(
                 firstCheckMs = 3_000,
                 trouble = trouble,
                 idle = idle,
+                pinned = { pinned },
             ) { next, _ ->
                 // Новый прокси поднимается в отдельной корутине: эта (сторож) будет отменена при перезапуске.
                 scope.launch { choose(next.id, auto = true) }
@@ -301,6 +304,8 @@ class BypassController(
      */
     suspend fun choose(id: String, auto: Boolean = false, drain: Boolean = false) {
         if (auto && !enabled) return
+        // Выбор пользователя сторож не перебивает; автоматический (подбор, сторож) снимает закрепление.
+        pinned = !auto
         settings.setStrategy(id)
         network.current.value?.key?.let { key -> results.update(key) { it.copy(chosen = id) } }
         settings.resolveStrategy(id)?.let { startWith(it, drain) }
@@ -312,6 +317,7 @@ class BypassController(
      */
     fun pick() {
         if (autoPick.running) return
+        unpin(check = false)
         scope.launch {
             val key = network.current.value?.key
             val ranking = autoPick.runFull(onWorking = { first ->
@@ -325,6 +331,16 @@ class BypassController(
                 choose(best.strategy.id, auto = true, drain = current?.works == true)
             }
         }
+    }
+
+    /** Стратегия выбрана пользователем в списке — сторож её не меняет, пока не запустят подбор. */
+    @Volatile private var pinned = false
+
+    /** Вернуть стратегию сторожу: он проверит её сейчас и при сбое заменит сам. */
+    fun unpin(check: Boolean = true) {
+        pinned = false
+        (_status.value as? BypassStatus.Running)?.let { _status.value = it.copy(pinned = false) }
+        if (check) trouble.tryEmit(Unit)
     }
 
     private fun currentId(): String? = (_status.value as? BypassStatus.Running)?.strategy?.id
