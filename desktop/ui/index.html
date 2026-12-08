@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Tube DPI</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="glow" aria-hidden="true"></div>
+  <main class="page">
+    <header class="titlebar">
+      <img class="brand-mark" src="logo.svg" width="32" height="32" alt="" />
+      <div class="brand">Tube DPI</div>
+      <span class="spacer"></span>
+      <button class="pill pill-accent hidden" id="update"></button>
+      <button class="icon-btn" id="open-settings" aria-label="Настройки" title="Настройки">
+        <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
+      </button>
+    </header>
+
+    <div id="banners"></div>
+
+    <!-- Обход: один большой переключатель, статус и выбор стратегии. -->
+    <section class="card main-card" id="bypass-card">
+      <div class="main-row">
+        <div class="main-text">
+          <div class="main-title">YouTube и Discord</div>
+          <div class="main-status" id="status"><span class="dot"></span><span id="status-text">Выключено</span></div>
+        </div>
+        <button class="switch switch-lg" role="switch" id="toggle" aria-label="Обход для YouTube и Discord"><span class="switch-knob"></span></button>
+      </div>
+      <div class="progress hidden" id="progress"><div class="progress-bar" id="progress-bar"></div></div>
+      <div class="chips" id="checks"></div>
+      <div class="actions">
+        <button class="btn" id="open-strategy">Стратегия: <b id="strategy-name">—</b></button>
+        <button class="btn btn-ghost" id="pick">Подобрать</button>
+      </div>
+    </section>
+
+    <!-- Telegram. -->
+    <section class="card main-card">
+      <div class="main-row">
+        <div class="main-text">
+          <div class="main-title">Telegram</div>
+          <div class="main-status" id="tg-status"><span class="dot"></span><span id="tg-text">Выключено</span></div>
+        </div>
+        <button class="switch switch-lg" role="switch" id="tg" aria-label="Прокси для Telegram"><span class="switch-knob"></span></button>
+      </div>
+      <div class="actions hidden" id="tg-actions">
+        <button class="btn btn-primary" id="tg-open">Подключить Telegram</button>
+        <button class="icon-btn icon-btn-lg" id="tg-copy" aria-label="Скопировать ссылку" title="Скопировать ссылку">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="9" y="9" width="13" height="13" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>
+        </button>
+      </div>
+    </section>
+  </main>
+
+  <!-- Выбор стратегии. -->
+  <div class="backdrop hidden" id="strategy-sheet">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="strategy-title">
+      <div class="sheet-head">
+        <h2 id="strategy-title">Стратегия</h2>
+        <button class="icon-btn" data-close aria-label="Закрыть">✕</button>
+      </div>
+      <div class="sheet-actions">
+        <button class="btn btn-primary" id="pick2">Подобрать автоматически</button>
+        <button class="btn" id="check">Проверить</button>
+      </div>
+      <div class="list" id="strategy-list"></div>
+    </div>
+  </div>
+
+  <!-- Настройки. -->
+  <div class="backdrop hidden" id="settings-sheet">
+    <div class="sheet" role="dialog" aria-modal="true" aria-labelledby="settings-title">
+      <div class="sheet-head">
+        <h2 id="settings-title">Настройки</h2>
+        <button class="icon-btn" data-close aria-label="Закрыть">✕</button>
+      </div>
+
+      <div class="group">
+        <div class="row"><span class="row-title">Запускать вместе с Windows</span>
+          <button class="switch" role="switch" data-flag="autostart" aria-label="Запускать вместе с Windows"><span class="switch-knob"></span></button></div>
+        <div class="row"><span class="row-title">Чинить обход автоматически</span>
+          <button class="switch" role="switch" data-flag="watchdog" aria-label="Чинить обход автоматически"><span class="switch-knob"></span></button></div>
+        <div class="row"><span class="row-title">Проверять обновления</span>
+          <button class="switch" role="switch" data-flag="check_updates" aria-label="Проверять обновления"><span class="switch-knob"></span></button></div>
+      </div>
+
+      <button class="disclosure" data-toggle="advanced" aria-expanded="false">Дополнительно <span class="chev">›</span></button>
+      <div class="group collapse" id="advanced">
+        <div class="row"><span class="row-title">Обход для видео (YouTube WS)</span>
+          <select class="select" id="ws" aria-label="Обход для видео">
+            <option value="ws-disorder">Обычный</option>
+            <option value="ws-disorder2">Усиленный</option>
+            <option value="ws-fake">С фейком</option>
+            <option value="disabled">Выключен</option>
+          </select></div>
+        <div class="row row-stack"><span class="row-title">Игры</span>
+          <div class="segmented" id="game" aria-label="Игры">
+            <button data-v="disabled">Выкл</button><button data-v="all">TCP и UDP</button><button data-v="tcp">TCP</button><button data-v="udp">UDP</button>
+          </div></div>
+        <div class="row row-stack"><span class="row-title">Обход по IP-адресам</span>
+          <div class="segmented" id="ipset" aria-label="Обход по IP-адресам">
+            <button data-v="none">Выкл</button><button data-v="loaded">По списку</button><button data-v="any">Все адреса</button>
+          </div></div>
+      </div>
+
+      <button class="disclosure" data-toggle="lists" aria-expanded="false">Списки сайтов <span class="chev">›</span></button>
+      <div class="group collapse" id="lists">
+        <div class="actions">
+          <button class="btn" data-list="list-general-user.txt">Мои сайты</button>
+          <button class="btn" data-list="list-exclude-user.txt">Исключения</button>
+          <button class="btn" data-list="ipset-exclude-user.txt">Исключения IP</button>
+        </div>
+      </div>
+
+      <button class="disclosure" data-toggle="journal" aria-expanded="false">Журнал <span class="chev">›</span></button>
+      <div class="group collapse" id="journal">
+        <pre class="log" id="log"></pre>
+      </div>
+
+      <button class="disclosure" data-toggle="about" aria-expanded="false">О программе <span class="chev">›</span></button>
+      <div class="group collapse" id="about">
+        <p class="about">Tube DPI <span id="version"></span></p>
+        <div class="actions">
+          <button class="btn" data-href="https://github.com/DenHaIz/Tube_DPI">Tube DPI</button>
+          <button class="btn" data-href="https://github.com/bol-van/zapret2">zapret2</button>
+          <button class="btn" data-href="https://github.com/Flowseal/zapret-discord-youtube">Flowseal</button>
+          <button class="btn" data-href="https://github.com/Flowseal/tg-ws-proxy">tg-ws-proxy</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <div class="toasts" id="toasts"></div>
+  <script src="app.js"></script>
+</body>
+</html>

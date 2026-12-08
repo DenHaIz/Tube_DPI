@@ -6,7 +6,8 @@
 
 Два Android-приложения для просмотра YouTube в России без внешних серверов, на общем ядре обхода DPI (byedpi, как ByeDPI/zapret):
 
-- **Tube** (`:app`, `com.tube.dpi`) — локальный VPN только для выбранных приложений (YouTube, ReVanced, Morphe, Music, GmsCore) пропускает их трафик через byedpi. Репозиторий https://github.com/DenHaIz/Tube_DPI.
+- **Tube DPI для Windows** (`desktop/`, Rust + Tauri 2) — с 0.6 именно он выходит в https://github.com/DenHaIz/Tube_DPI. Раздел «Tube DPI для Windows» ниже.
+- **Tube** (`:app`, `com.tube.dpi`) — локальный VPN только для выбранных приложений (YouTube, ReVanced, Morphe, Music, GmsCore) пропускает их трафик через byedpi. Последняя версия — 0.5 (Tube_DPI); дальше мобильная версия — Tube Player.
 - **Tube Player** (`:client`, `com.tube.player`) — свой лёгкий клиент YouTube (NewPipeExtractor + Media3) со встроенным byedpi, без VPN. Репозиторий https://github.com/DenHaIz/Tube_player. Подробно — раздел «Tube Player» ниже.
 - minSdk 26, targetSdk 36, compileSdk 37. Лицензия GPL-3.0.
 
@@ -152,6 +153,36 @@ WebView входа ─► androidx.webkit ProxyController ─► тот же SOC
 
 Тулчейн общий с Woody: `.toolchain` — junction на `..\Android TODO\.toolchain` (создаётся `env.ps1`). Путь без пробелов обязателен: ndk-build падает на пробеле в «Android TODO», а 8.3-имена Gradle разворачивает обратно. NDK 29 доставлен в общий SDK; `sdkmanager` устарел — `cmdline-tools\latest\bin\android.exe sdk install <пакет>`.
 
+## Tube DPI для Windows (`desktop/`)
+
+Оболочка над `winws2.exe` (zapret2, WinDivert) со стратегиями Flowseal zapret-discord-youtube 2.0.0 и встроенным прокси Telegram. Название приложения — «Tube DPI» (с пробелом), exe — `TubeDPI.exe`, идентификатор `com.tube.dpi.desktop`.
+
+| Файл | Что внутри |
+|---|---|
+| `scripts/fetch-engine.ps1` | скачивает zip релиза Flowseal (версия и SHA-256 зашиты) в `desktop/engine` (не в git): `bin/` (winws2, cygwin1.dll, WinDivert, фейки), `lua/`, `lists/`, `general*.bat`. Новая версия Flowseal — поменять `$Version`/`$Sha256` |
+| `src/strategies.rs` | разбор `general*.bat` в argv: склейка строк с `^`, подстановка `%BIN%`/`%LISTS%`/`%LUA%`, игрового фильтра (`12`, когда выключен) и YouTube WS (`%YoutubeWSOptions%`/`%YoutubeWSProfile%` — как `service.bat`); режимы ipset (заглушка `203.0.113.113/32` / пусто / `ipset-all.txt.backup`); пользовательские списки |
+| `src/engine.rs` | запуск winws2 (cwd = `bin`, без окна), журнал stdout/stderr, Job Object с KILL_ON_JOB_CLOSE — при падении приложения winws2 не остаётся |
+| `src/checks.rs` | пробы: youtube.com ≥ 48 КБ, превью ≥ 8 КБ, видеоузел `/generate_204` (узел — регуляркой из страницы просмотра), discord.com; Discord в «прошла» не входит, только в оценку |
+| `src/lib.rs` | состояние, команды для окна, автоподбор (удачные — первыми, провал за сутки — в конец, два круга), сторож (раз в минуту, 2 сбоя подряд при живом интернете → переподбор; упавший winws2 перезапускается), трей, старт |
+| `src/tgproxy.rs` | перенос tg-ws-proxy: obfuscated2, WS `kwsN.web.telegram.org/apiws` для DC2/DC4 через 149.154.167.220, остальные DC — TCP (Cloudflare-путь оригинала не перенесён), пул 4 соединения на DC. Ссылка `tg://proxy?...&secret=dd<секрет>` |
+| `src/system.rs` | права (TokenElevation, перезапуск через `runas`), конфликты (winws/winws2/goodbyedpi, службы zapret/GoodbyeDPI), автозапуск — задача планировщика «Tube DPI» с `/RL HIGHEST`, отметки времени TCP |
+| `ui/` | окно без сборщика: `index.html`, `style.css` (элементы как в Streamly, пастельные цвета, короткие анимации), `app.js` (опрос `get_state` раз в секунду) |
+
+Сборка и проверка:
+
+```powershell
+. .\env.ps1                                   # Rust в .toolchain\rustup и .toolchain\cargo
+.\desktop\scripts\fetch-engine.ps1
+cd desktop\src-tauri
+cargo test --lib                              # разбор всех .bat настоящего релиза, порядок подбора, версии, прокси TG
+cargo test --lib -- --ignored                 # живые проверки прокси Telegram (DC2 по WS, DC1 по TCP)
+cargo tauri build                             # target\release\TubeDPI.exe и bundle\nsis\Tube DPI_X.Y.Z_x64-setup.exe
+```
+
+- Манифест `asInvoker`, права приложение просит само (`system::relaunch_elevated`): с `requireAdministrator` Windows не запускает даже тестовые exe из неповышенной консоли. Для разработки без UAC — `--no-elevate` (обход тогда не работает, окно — да). `--minimized` — старт в трей (так запускает задача планировщика).
+- Работу обхода проверяет только владелец в РФ: сервер в Финляндии, консоль не повышена.
+- Окно можно посмотреть в браузере: скопировать `ui/` и подменить `window.__TAURI__.core.invoke` заглушкой.
+
 ```powershell
 git submodule update --init --recursive
 . .\env.ps1
@@ -182,6 +213,8 @@ Release подписан debug-ключом общего тулчейна (`.too
 
 - **byedpi после 2026-12-03:** `ssl_err` (`-As`, буква `s` в `-At,r,s`) срабатывает только на плохой ServerHello, а не на закрытие соединения сервером (FIN) — группа «на запасной случай» только с `-As` почти не включается, поэтому во встроенных — `-At,r,s`. `-I` теперь у каждой группы свой. При обновлении submodule сверять таблицу опций `StrategyArgs` с `options[]` в `main.c`.
 - **Белый список (мобильная сеть):** `Whitelist.check` — российские сайты (ya.ru, vk.com, gosuslugi.ru, sberbank.ru по системному DNS) открывают TCP, а ни один зарубежный адрес (8.8.8.8, 1.1.1.1, 9.9.9.9, Fastly, GitHub) — нет. Тогда `AutoPick` не перебирает стратегии (лог «whitelist mode»), сторож не помечает текущую сломанной и проверяет снова через 2 мин; `AutoPick.whitelisted` → красная точка и объяснение в листе обхода (плеер) и на главном экране (Tube). Без связи совсем — не белый список.
+**Tube DPI (Windows), с 0.6:** версия — в `desktop/src-tauri/Cargo.toml` и `tauri.conf.json`; `cargo test --lib`, `cargo tauri build`; в релиз Tube_DPI — установщик `TubeDPI-X.Y.Z-setup.exe` и портативный `TubeDPI-X.Y.Z-portable.zip` (`TubeDPI.exe` + `engine/` + `THIRD_PARTY.md`). Тег `vX.Y`, автор только DenHaIz, описание короткое RU + EN. Старые Android-версии Tube ищут в `releases/latest` файл `Tube-X.Y.apk` — у них проверка обновлений теперь не находит APK; в описании 0.6 сказано, что мобильная версия — Tube Player.
+
 - **Android TV / пульт.** Robolectric: квалификатор ТВ — по порядку Android, `w960dp-h540dp-land-television-xhdpi` (`…-xhdpi-television` не разбирается); без `LocalInputModeManager.requestInputMode(InputMode.Keyboard)` в тесте режим касаний — кнопки не берут фокус. `focusRestorer()` сам задаёт `onEnter`/`onExit` — свой `focusProperties { onExit }` на том же узле его перекрывает (страница видео поэтому без восстановления, только ловушка). Lint (`RestrictedApi`) запрещает переопределять `ComponentActivity.dispatchKeyEvent` — возврат фокуса в `onKeyDown` (туда приходят только необработанные нажатия). `clickable` без индикации всё равно берёт фокус пульта — подложки и «перехватчики тапов» листов — `pointerInput { detectTapGestures }`. ExoPlayer под Robolectric: настоящий `playback.open` подключается к `PlaybackService` и падает (`ComponentName` null) — в тестах только `playback.preview`. `maxresdefault` у YouTube на деле 1280×720 (как `hq720`) и бывает 404 — не нужен.
 
 - **Bash-инструмент портит `\\` в heredoc** (превращает в настоящие переводы строк/склеивает строки). Для правок с экранированием писать Python-скрипт в файл и запускать его, либо пользоваться Edit.
@@ -204,6 +237,8 @@ Release подписан debug-ключом общего тулчейна (`.too
 - **Tube Player для Android TV** (локальная сборка `TV-versions/TubePlayer-TV-0.4.9.2.apk`, на GitHub не выкладывалась) — управление пультом, баннер для главного экрана ТВ, видео сразу во весь экран, облегчённый вывод видео для слабых приставок.
 - **Tube Player 0.4.9.2** — «подтвердите, что вы не бот»: запасные клиенты плеера (iOS, Android VR); меньше запросов плеера (проверка обхода и «Для вас» без извлечения видео); верные просмотры и даты на русском; эфиры; исправления сторожа, обхода и безопасности по полной проверке сети.
 - **Tube Player 0.4.9.1** — видео снова открываются: в 0.4.9 язык без страны ломал User-Agent плеера, и YouTube на всё отвечал «подтвердите, что вы не бот»; повтор с en-GB при такой ошибке.
+- **Tube DPI 0.6 (Windows)** — первая версия для Windows: движок zapret2 (winws2) и стратегии Flowseal 2.0.0, автоподбор и сторож, прокси для Telegram Desktop (перенос tg-ws-proxy), настройки Flowseal (YouTube WS, игровой фильтр, IP), свои списки, трей, автозапуск, проверка конфликтов и обновлений. Мобильная версия Tube больше не выпускается — её заменил Tube Player.
+
 - **Tube Player 0.4.9** — выдача YouTube на языке приложения (названия, даты, подписки, страница видео; NewPipe подменял язык на en-GB); сортировка канала больше не показывает «Видео нет» (сессия посетителя для чипов, повторы).
 - **Tube Player 0.4.8** — обход: порядок кандидатов по опыту сетей, первая рабочая стратегия включается сразу, сторож просыпается от сбоев живого трафика, запасная стратегия, без часовых пауз, проверка настоящим видеопотоком, мягкая смена, перезапуск упавшего byedpi; чистка списка (повторы, QUIC). Исправления по проверке сети: файлы в своей стратегии, кэш DNS, редиректы с cookie, прокси при входе, подпись обновления.
 - **Tube Player 0.4.7** — страница канала: сортировка «Новые / Популярные / Старые» и период «с … по …» (лист с датами и быстрыми вариантами).
