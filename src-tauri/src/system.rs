@@ -126,6 +126,45 @@ pub fn open_in_notepad(path: &Path) {
     let _ = Command::new("notepad.exe").arg(path).spawn();
 }
 
+/// Папка данных WebView2 (окна приложения). По умолчанию Tauri кладёт её в
+/// %LOCALAPPDATA%\com.tube.dpi.desktop\EBWebView, и WebView2 падает с «не может выполнять чтение и запись
+/// в своём каталоге данных», если папку создал процесс с другими правами (запуск без прав после отказа в UAC,
+/// затем — с правами, или учётная запись администратора, введённая в окне UAC). Поэтому у запуска
+/// с правами и без — разные папки, и каждая проверяется записью; не вышло — временная папка.
+pub fn webview_dir(elevated: bool) -> std::path::PathBuf {
+    use std::path::PathBuf;
+    let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if elevated {
+        if let Ok(p) = std::env::var("ProgramData") {
+            candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2").join(&user));
+        }
+        if let Ok(p) = std::env::var("LOCALAPPDATA") {
+            candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2-admin"));
+        }
+    } else if let Ok(p) = std::env::var("LOCALAPPDATA") {
+        candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2"));
+    }
+    let suffix = if elevated { "admin" } else { "user" };
+    candidates.push(std::env::temp_dir().join(format!("TubeDPI-WebView2-{user}-{suffix}")));
+    for dir in &candidates {
+        if writable(dir) {
+            return dir.clone();
+        }
+    }
+    candidates.pop().unwrap_or_else(|| std::env::temp_dir().join("TubeDPI-WebView2"))
+}
+
+fn writable(dir: &Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(".write-test");
+    let ok = std::fs::write(&probe, b"ok").is_ok();
+    let _ = std::fs::remove_file(&probe);
+    ok
+}
+
 /// Запущен ли процесс с повышенными правами (токен TokenElevation).
 pub fn is_elevated() -> bool {
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
