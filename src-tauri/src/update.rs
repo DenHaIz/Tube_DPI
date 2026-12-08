@@ -1,6 +1,8 @@
 //! Обновления из релизов DenHaIz/Tube_DPI: проверка (API GitHub, при сбое — редирект страницы релиза)
-//! и установка: установщик скачивается во временную папку, сверяется с SHA-256 из API (поле digest),
-//! ставится тихо (`/S`) и снова запускает приложение. Портативной версии — только ссылка на релиз.
+//! и установка: установщик скачивается в папку программы (Program Files — писать туда может только
+//! администратор, поэтому подменить файл до запуска нельзя), сверяется с SHA-256 из API (поле digest),
+//! ставится тихо (`/S`) и снова запускает приложение. Без контрольной суммы и в портативной версии — только
+//! ссылка на релиз.
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -85,8 +87,17 @@ async fn latest() -> anyhow::Result<Latest> {
     })
 }
 
+/// Тег релиза — только версия (v1.2.3): он попадает в путь к файлу и в команду установки.
+fn tag_ok(tag: &str) -> bool {
+    let v = tag.strip_prefix('v').unwrap_or(tag);
+    !v.is_empty() && v.len() <= 20 && v.split('.').all(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+}
+
 pub async fn check(current: &str) -> anyhow::Result<Option<UpdateInfo>> {
     let l = latest().await?;
+    if !tag_ok(&l.tag) {
+        anyhow::bail!("непонятный тег релиза");
+    }
     Ok(newer(&l.tag, current).then(|| UpdateInfo {
         version: l.tag.trim_start_matches('v').to_string(),
         url: format!("https://github.com/{REPO}/releases/tag/{}", l.tag),
@@ -100,27 +111,47 @@ pub fn installed() -> bool {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("uninstall.exe").exists())).unwrap_or(false)
 }
 
-/// Скачивает установщик и проверяет SHA-256 (если известна). Возвращает путь к файлу.
+/// Папка для скачанного установщика: рядом с программой (только для установленной версии).
+fn update_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("update")))
+}
+
+/// Убрать установщик, оставшийся от прошлого обновления.
+pub fn cleanup() {
+    if let Some(d) = update_dir() {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+const MAX_SETUP: usize = 200 * 1024 * 1024;
+
+/// Скачивает установщик и сверяет SHA-256 (без неё не ставит). Возвращает путь к файлу.
 pub async fn download(info: &UpdateInfo, progress: impl Fn(u64, u64)) -> anyhow::Result<PathBuf> {
+    let want = info.sha256.clone().ok_or_else(|| anyhow::anyhow!("GitHub не сообщил контрольную сумму"))?;
+    if !tag_ok(&info.version) {
+        anyhow::bail!("непонятная версия");
+    }
     let url = info.setup_url.clone().ok_or_else(|| anyhow::anyhow!("в релизе нет установщика"))?;
     let resp = client(600)?.get(&url).send().await?.error_for_status()?;
     let total = resp.content_length().unwrap_or(0);
     let mut stream = resp.bytes_stream();
-    let mut data = Vec::with_capacity(total as usize);
+    let mut data = Vec::with_capacity((total as usize).min(MAX_SETUP));
     while let Some(chunk) = stream.next().await {
         data.extend_from_slice(&chunk?);
+        if data.len() > MAX_SETUP {
+            anyhow::bail!("установщик слишком большой");
+        }
         progress(data.len() as u64, total);
     }
     if data.len() < 512 * 1024 || !data.starts_with(b"MZ") {
         anyhow::bail!("скачан не установщик ({} Б)", data.len());
     }
-    if let Some(want) = &info.sha256 {
-        let got = hex::encode(Sha256::digest(&data));
-        if &got != want {
-            anyhow::bail!("контрольная сумма установщика не совпала");
-        }
+    if hex::encode(Sha256::digest(&data)) != want {
+        anyhow::bail!("контрольная сумма установщика не совпала");
     }
-    let path = std::env::temp_dir().join(format!("TubeDPI-{}-setup.exe", info.version));
+    let dir = update_dir().ok_or_else(|| anyhow::anyhow!("нет папки программы"))?;
+    tokio::fs::create_dir_all(&dir).await?;
+    let path = dir.join(format!("TubeDPI-{}-setup.exe", info.version));
     tokio::fs::write(&path, &data).await?;
     Ok(path)
 }
@@ -130,8 +161,9 @@ pub async fn download(info: &UpdateInfo, progress: impl Fn(u64, u64)) -> anyhow:
 pub fn run_installer(setup: &Path) -> anyhow::Result<()> {
     use std::os::windows::process::CommandExt;
     let exe = std::env::current_exe()?;
-    // cmd ждёт 2 с (приложение успевает закрыться), ставит тихо и запускает новую версию.
-    let script = format!("timeout /t 2 /nobreak >nul & \"{}\" /S & start \"\" \"{}\"", setup.display(), exe.display());
+    // cmd ждёт ~2 с (приложение успевает закрыться), ставит тихо и запускает новую версию.
+    // Не timeout: без консоли он сразу выходит с ошибкой «перенаправление ввода не поддерживается».
+    let script = format!("ping -n 3 127.0.0.1 >nul & \"{}\" /S & start \"\" \"{}\"", setup.display(), exe.display());
     std::process::Command::new("cmd").args(["/C", &script]).creation_flags(0x0800_0000).spawn()?;
     Ok(())
 }
@@ -145,5 +177,8 @@ mod tests {
         assert!(!super::newer("v0.6", "0.6.0"));
         assert!(!super::newer("v0.5", "0.6.0"));
         assert!(super::newer("v0.6.3", "0.6.2"));
+        assert!(super::newer("v1.0", "0.6.2"));
+        assert!(super::tag_ok("v1.0.0") && super::tag_ok("1.2"));
+        assert!(!super::tag_ok("v1.0\" & calc") && !super::tag_ok("v1..0") && !super::tag_ok("latest"));
     }
 }

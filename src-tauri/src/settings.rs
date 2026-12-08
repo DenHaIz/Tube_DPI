@@ -68,8 +68,16 @@ impl Settings {
         self.look() != "light"
     }
 
+    /// Повреждённый файл не затирается молча: он сохраняется рядом как settings.json.bad.
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+        let Ok(text) = std::fs::read_to_string(path) else { return Self::default() };
+        match serde_json::from_str(&text) {
+            Ok(s) => s,
+            Err(_) => {
+                let _ = std::fs::copy(path, path.with_extension("json.bad"));
+                Self::default()
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) {

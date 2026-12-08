@@ -117,9 +117,23 @@ pub fn set_autostart(on: bool, exe: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Открыть файл, папку или ссылку (в том числе tg://) программой по умолчанию.
+/// Открыть ссылку (https://, tg://) программой по умолчанию. Через explorer.exe: он передаёт ссылку
+/// оболочке пользователя, и браузер или Telegram запускаются с обычными правами, а не администратора,
+/// как Tube DPI. Не вышло — запасной путь через rundll32.
 pub fn open(target: &str) {
-    let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
+    if Command::new("explorer.exe").arg(target).spawn().is_err() {
+        let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
+    }
+}
+
+/// Программа лежит в Program Files (писать туда могут только администраторы).
+pub fn in_program_files() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let exe = exe.to_string_lossy().to_lowercase();
+    ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
+        .iter()
+        .filter_map(|v| std::env::var(v).ok())
+        .any(|dir| !dir.is_empty() && exe.starts_with(&(dir.to_lowercase().trim_end_matches('\\').to_string() + "\\")))
 }
 
 pub fn open_in_notepad(path: &Path) {
@@ -277,4 +291,44 @@ pub fn relaunch_elevated() -> bool {
         ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL)
     };
     r as isize > 32
+}
+
+/// Тема всплывающих меню процесса (меню трея): тёмная или светлая — как тема приложения,
+/// а не как в Windows. Недокументированные функции uxtheme.dll (порядковые 135 и 136), которыми
+/// пользуются и сам проводник, и tao; на старых сборках Windows 10 их нет — тогда меню остаётся как есть.
+pub fn set_menu_theme(dark: bool) {
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
+    type FlushMenuThemes = unsafe extern "system" fn();
+    let name: Vec<u16> = "uxtheme.dll".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let lib = LoadLibraryW(name.as_ptr());
+        if lib.is_null() {
+            return;
+        }
+        // 2 — всегда тёмная, 3 — всегда светлая.
+        if let Some(f) = GetProcAddress(lib, 135usize as *const u8) {
+            let set: SetPreferredAppMode = std::mem::transmute(f);
+            set(if dark { 2 } else { 3 });
+        }
+        if let Some(f) = GetProcAddress(lib, 136usize as *const u8) {
+            let flush: FlushMenuThemes = std::mem::transmute(f);
+            flush();
+        }
+    }
+}
+
+/// Размер значка в трее с учётом масштаба экрана (16 px при 100 %, 24 px при 150 %).
+pub fn small_icon_size() -> u32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    match unsafe { GetSystemMetrics(SM_CXSMICON) } {
+        n if n > 0 => n as u32,
+        _ => 16,
+    }
+}
+
+/// Вернуть системе память, оставшуюся после закрытого окна: страницы подгрузятся обратно по требованию.
+pub fn trim_memory() {
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
+    unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
 }

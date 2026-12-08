@@ -134,7 +134,30 @@ fn youtube_ws(opts: &Options, lua: &str) -> (String, String) {
 }
 
 /// argv для winws2 из .bat-файла стратегии.
+/// Порты игрового фильтра: только цифры, запятые и дефисы. Иное значение (из правленого
+/// settings.json или окна) могло бы добавить winws2 свои аргументы — а он работает с правами администратора.
+pub fn ports_ok(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 200 && s.chars().all(|c| c.is_ascii_digit() || c == ',' || c == '-')
+}
+
+/// Имя стратегии — только имя .bat в папке движка, без путей.
+pub fn id_ok(id: &str) -> bool {
+    !id.is_empty() && !id.contains(['\\', '/', ':', '"', '\0']) && !id.contains("..")
+}
+
 pub fn build_args(paths: &Paths, id: &str, opts: &Options) -> anyhow::Result<Vec<String>> {
+    if !id_ok(id) {
+        anyhow::bail!("недопустимое имя стратегии");
+    }
+    let mut opts = opts.clone();
+    let def = Options::default();
+    if !ports_ok(&opts.game_tcp) {
+        opts.game_tcp = def.game_tcp.clone();
+    }
+    if !ports_ok(&opts.game_udp) {
+        opts.game_udp = def.game_udp;
+    }
+    let opts = &opts;
     let text = std::fs::read_to_string(paths.root.join(format!("{id}.bat")))?;
     let command = extract_command(&text).ok_or_else(|| anyhow::anyhow!("в {id}.bat нет запуска winws2.exe"))?;
 
@@ -279,6 +302,17 @@ pub fn set_ipset_mode(paths: &Paths, mode: IpsetMode) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_injected_ports_and_paths() {
+        assert!(ports_ok("1024-65535"));
+        assert!(ports_ok("80,443,1000-2000"));
+        assert!(!ports_ok("1 --debug=@C:\\x"));
+        assert!(!ports_ok(""));
+        assert!(id_ok("general (ALT4)"));
+        assert!(!id_ok("..\\..\\x"));
+        assert!(!id_ok("C:\\x"));
+    }
 
     #[test]
     fn tokenize_strips_quotes() {

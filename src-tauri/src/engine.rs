@@ -35,12 +35,23 @@ pub fn set_log_file(path: &Path) {
     }
 }
 
+/// Файл журнала не растёт больше 4 МБ за запуск (прокси Telegram пишет строку на каждое соединение).
+const LOG_FILE_MAX: u64 = 4 * 1024 * 1024;
+static LOG_FILE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 pub fn push_log(log: &Log, line: impl Into<String>) {
     let line = line.into();
     if let Some(f) = LOG_FILE.get() {
         use std::io::Write;
-        let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-        let _ = writeln!(f.lock().unwrap(), "[{t:8.1}] {line}");
+        use std::sync::atomic::Ordering;
+        let size = LOG_FILE_SIZE.fetch_add(line.len() as u64 + 12, Ordering::Relaxed);
+        if size < LOG_FILE_MAX {
+            let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+            let _ = writeln!(f.lock().unwrap(), "[{t:8.1}] {line}");
+        } else if size < LOG_FILE_MAX + 4096 {
+            let _ = writeln!(f.lock().unwrap(), "… журнал достиг 4 МБ, дальше — только в окне");
+            LOG_FILE_SIZE.store(LOG_FILE_MAX + 8192, Ordering::Relaxed);
+        }
     }
     let mut l = log.lock().unwrap();
     if l.len() >= LOG_LINES {
@@ -69,6 +80,8 @@ pub struct Engine {
     child: Option<Child>,
     job: HANDLE,
     pub strategy: Option<String>,
+    /// Номер запуска: растёт при каждом старте, по нему проверка понимает, к какому запуску относится.
+    pub generation: u64,
     pub log: Log,
 }
 
@@ -91,12 +104,13 @@ impl Engine {
             }
             job
         };
-        Self { child: None, job, strategy: None, log }
+        Self { child: None, job, strategy: None, generation: 0, log }
     }
 
     /// Запускает winws2 с готовыми аргументами; предыдущий экземпляр останавливается.
     pub fn start(&mut self, bin_dir: &Path, args: &[String], strategy: &str) -> anyhow::Result<()> {
         self.stop();
+        self.generation += 1;
         let exe = bin_dir.join("winws2.exe");
         if !exe.exists() {
             anyhow::bail!("не найден {}", exe.display());

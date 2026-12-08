@@ -26,6 +26,7 @@ use tokio_tungstenite::tungstenite::{Error as WsError, Message};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 /// Настройки прокси: порт на 127.0.0.1 и секрет (32 hex-символа = 16 байт).
+#[derive(Clone)]
 pub struct TgConfig {
     pub port: u16,
     pub secret_hex: String,
@@ -93,6 +94,8 @@ const MAX_PACKET: usize = 16 * 1024 * 1024;
 const POOL_SIZE: usize = 4;
 const POOL_MAX_AGE: Duration = Duration::from_secs(120);
 const POOL_CHECK_INTERVAL: Duration = Duration::from_secs(5);
+/// DC, к которому Telegram не обращался столько времени, пул не держит: в трее без Telegram — ни одного соединения.
+const POOL_IDLE: Duration = Duration::from_secs(10 * 60);
 const REFILL_BACKOFF_INITIAL: f64 = 1.0;
 const TCP_BACKOFF_INITIAL: f64 = 30.0;
 const BACKOFF_MAX: f64 = 3600.0;
@@ -359,6 +362,8 @@ type PoolKey = (u32, bool, bool); // DC, медиа, тестовый
 #[derive(Default)]
 struct PoolSlot {
     idle: VecDeque<(Ws, Instant)>,
+    /// Когда клиент последний раз брал соединение этого DC.
+    used: Option<Instant>,
     refilling: bool,
     failures: u32,
     retry_after: Option<Instant>,
@@ -506,6 +511,7 @@ fn pool_take(sh: &Arc<Shared>, key: PoolKey) -> Option<Ws> {
     {
         let mut pool = sh.pool();
         let slot = pool.entry(key).or_default();
+        slot.used = Some(now);
         while let Some((mut ws, created)) = slot.idle.pop_front() {
             if now.duration_since(created) < POOL_MAX_AGE && ws_alive(&mut ws) {
                 got = Some(ws);
@@ -604,11 +610,17 @@ async fn maintenance(sh: Arc<Shared>) {
         let keys: Vec<PoolKey> = {
             let mut pool = sh.pool();
             let now = Instant::now();
-            for slot in pool.values_mut() {
+            let mut active = Vec::new();
+            for (key, slot) in pool.iter_mut() {
+                if slot.used.is_none_or(|t| now.duration_since(t) > POOL_IDLE) {
+                    slot.idle.clear();
+                    continue;
+                }
                 slot.idle
                     .retain_mut(|(ws, created)| now.duration_since(*created) < POOL_MAX_AGE && ws_alive(ws));
+                active.push(*key);
             }
-            pool.keys().copied().collect()
+            active
         };
         for k in keys {
             schedule_refill(&sh, k);
@@ -962,6 +974,8 @@ pub async fn run(
     // прогрев пула для DC с WS-входом
     for (dc, _) in DC_WS_REDIRECTS {
         for is_media in [false, true] {
+            // Первые 10 минут пул держится и без клиента: Telegram обычно подключается сразу после запуска.
+            sh.pool().entry((dc, is_media, false)).or_default().used = Some(Instant::now());
             schedule_refill(&sh, (dc, is_media, false));
         }
     }
