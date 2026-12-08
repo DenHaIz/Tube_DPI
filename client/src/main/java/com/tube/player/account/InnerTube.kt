@@ -34,8 +34,14 @@ class InnerTube(private val client: () -> OkHttpClient, private val account: () 
 
     class NotSignedIn : IllegalStateException("not signed in")
 
-    /** Рекомендации аккаунта (главная youtube.com). */
-    suspend fun home(): List<FeedItem> = items(browse("FEwhat_to_watch"))
+    /**
+     * Рекомендации аккаунта (главная youtube.com): первая страница (`token` = null) или следующая — по токену
+     * из `continuationItemRenderer` предыдущей. Вторым — токен следующей страницы (null — конец).
+     */
+    suspend fun homePage(token: String? = null): Pair<List<FeedItem>, String?> {
+        val root = if (token == null) browse("FEwhat_to_watch") else post("browse", JsonObject.builder().value("continuation", token).done())
+        return items(root) to continuation(root)
+    }
 
     /** Лента подписок аккаунта. */
     suspend fun subscriptionsFeed(): List<FeedItem> = items(browse("FEsubscriptions"))
@@ -122,6 +128,23 @@ class InnerTube(private val client: () -> OkHttpClient, private val account: () 
          * (прямой `TimeAgoPatternsManager` для «ru-RU» отдаёт null — даты терялись). Просмотры новых карточек
          * NewPipe понимает только с K/M/B — «13 тыс. просмотров» было бы 13; пересчитываем по тексту ([views]).
          */
+        /**
+         * Токен следующей страницы ленты — из последнего `continuationItemRenderer` (у чипов-фильтров свои
+         * `continuationCommand`, они перезагружают ленту, а не продолжают её — их не берём).
+         */
+        fun continuation(root: JsonObject): String? {
+            var token: String? = null
+            walk(root) { key, value ->
+                if (key == "continuationItemRenderer") {
+                    value.getObject("continuationEndpoint").getObject("continuationCommand").getString("token")?.let { token = it }
+                    false
+                } else {
+                    true
+                }
+            }
+            return token
+        }
+
         fun items(root: JsonObject): List<FeedItem> {
             val collector = StreamInfoItemsCollector(ServiceList.YouTube.serviceId)
             val parser = runCatching { ServiceList.YouTube.getTimeAgoParser(NewPipe.getPreferredLocalization()) }.getOrNull()

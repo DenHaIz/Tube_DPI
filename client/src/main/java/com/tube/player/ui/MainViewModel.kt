@@ -30,6 +30,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import org.schabi.newpipe.extractor.Page
 
 enum class Tab { Home, Subscriptions, Library }
 
@@ -86,31 +87,87 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         if (kiosk != null) {
             Feed(viewModelScope, { repo.kiosk(kiosk) }, { page -> repo.kiosk(kiosk, page) })
         } else {
-            Feed(viewModelScope, { Paged(forYou(), null) })
+            Feed(viewModelScope, { forYouFirst() }, { page -> forYouMore(page) })
         }
     }
 
+    /** Что уже стояло в начале «Для вас» последние дни — уходит в конец ленты. */
+    private val shown by lazy { ShownStore(app) }
+
+    /** Одна лента «Для вас» (до «обновить»): взятые зёрна, число страниц, свой случайный порядок. */
+    private class ForYouSession {
+        val used = HashSet<String>()
+        var pages = 0
+        val random = kotlin.random.Random(System.nanoTime())
+    }
+    private var forYouSession = ForYouSession()
+
     /**
-     * «Для вас»: с аккаунтом — рекомендации YouTube; без него — похожие на недавно просмотренные
-     * и свежие видео подписок, вперемешку. Если истории нет — музыка и игры в тренде.
+     * «Для вас»: с аккаунтом — рекомендации YouTube (со следующими страницами); без него или если YouTube их не дал
+     * (у аккаунта выключена история) — своя подборка ([ForYouMix]): похожие на разные просмотренные и свежие видео
+     * подписок, каждый раз по-новому. Если истории нет — музыка и игры в тренде.
      */
-    private suspend fun forYou(): List<FeedItem> {
+    private suspend fun forYouFirst(): Paged<FeedItem> {
+        val session = ForYouSession().also { forYouSession = it }
         if (account.value != null) {
-            runCatching { container.innerTube.home() }.getOrNull()?.takeIf { it.isNotEmpty() }?.let { return it }
+            runCatching { container.innerTube.homePage() }.getOrNull()?.takeIf { it.first.isNotEmpty() }?.let { (items, token) ->
+                return Paged(items, token?.let { Page(ACCOUNT_PAGE, it) })
+            }
         }
-        val recent = container.library.history.items.value.take(3).map { it.video.url }
-        if (recent.isEmpty()) {
-            val music = runCatching { repo.kiosk(Kiosk.Music).items }
-            val gaming = runCatching { repo.kiosk(Kiosk.Gaming).items }
-            val mixed = interleave(listOf(music.getOrDefault(emptyList()), gaming.getOrDefault(emptyList())))
-            // Оба раздела не загрузились — показываем настоящую причину, а не «пусто».
-            if (mixed.isEmpty()) (music.exceptionOrNull() ?: gaming.exceptionOrNull())?.let { throw it }
-            return mixed
+        val local = if (historyUrls().isEmpty()) emptyList() else localPage(session)
+        val items = local.ifEmpty { trending(session) }
+        shown.remember(items.take(ShownStore.TOP).mapNotNull { (it as? VideoItem)?.id })
+        return Paged(items, if (local.isNotEmpty() && hasMoreLocal(session)) Page(LOCAL_PAGE) else null)
+    }
+
+    private suspend fun forYouMore(page: Page): Paged<FeedItem> {
+        if (page.url == ACCOUNT_PAGE) {
+            val (items, token) = container.innerTube.homePage(page.id)
+            return Paged(items, token?.let { Page(ACCOUNT_PAGE, it) })
         }
-        // Только похожие (запрос `next`), без извлечения видео: 3 полных извлечения подряд без просмотра — как у бота.
-        val related = viewModelScopeAsync(recent) { url -> repo.related(url).filterIsInstance<VideoItem>() }
+        val session = forYouSession
+        val items = localPage(session)
+        return Paged(items, if (hasMoreLocal(session)) Page(LOCAL_PAGE) else null)
+    }
+
+    private fun historyUrls() = container.library.history.items.value.map { it.video.url }
+
+    private fun hasMoreLocal(session: ForYouSession) =
+        session.pages < ForYouMix.MAX_PAGES && historyUrls().distinct().take(ForYouMix.HISTORY_WINDOW).any { it !in session.used }
+
+    /**
+     * Страница своей подборки: похожие на новые зёрна (только запрос `next`, без извлечения видео — 3 полных
+     * извлечения подряд без просмотра похожи на бота), на первой — и свежие видео подписок.
+     */
+    private suspend fun localPage(session: ForYouSession): List<FeedItem> {
+        val first = session.pages == 0
+        val seeds = ForYouMix.seeds(historyUrls(), session.used, ForYouMix.SEEDS_PER_PAGE, session.random)
+        session.used += seeds
+        session.pages++
         val watched = container.library.history.items.value.map { it.video.id }.toSet()
-        return interleave(related).filter { it !is VideoItem || it.id !in watched }
+        val related = viewModelScopeAsync(seeds) { url -> repo.related(url).filterIsInstance<VideoItem>() }
+        val subs = if (first) listOf(subscriptionFresh(session, watched)) else emptyList()
+        return ForYouMix.mix(related + subs, watched, shown.recent(), session.random)
+    }
+
+    /** Свежие видео подписок: из уже загруженной ленты подписок, иначе — RSS трёх случайных каналов. */
+    private suspend fun subscriptionFresh(session: ForYouSession, watched: Set<String>): List<VideoItem> {
+        val loaded = subscriptionsFeed.state.items.filterIsInstance<VideoItem>()
+        val videos = loaded.ifEmpty {
+            val channels = container.library.subscriptions.items.value.shuffled(session.random).take(3).map { it.channel.url }
+            viewModelScopeAsync(channels) { url -> repo.feed(url) }.flatten()
+        }
+        return ForYouMix.freshFromSubscriptions(videos, watched, System.currentTimeMillis(), session.random)
+    }
+
+    /** Без истории: музыка и игры в тренде вперемешку (каждый раз в другом порядке). */
+    private suspend fun trending(session: ForYouSession): List<FeedItem> {
+        val music = runCatching { repo.kiosk(Kiosk.Music).items }
+        val gaming = runCatching { repo.kiosk(Kiosk.Gaming).items }
+        val mixed = ForYouMix.mix(listOf(music.getOrDefault(emptyList()), gaming.getOrDefault(emptyList())), emptySet(), shown.recent(), session.random)
+        // Оба раздела не загрузились — показываем настоящую причину, а не «пусто».
+        if (mixed.isEmpty()) (music.exceptionOrNull() ?: gaming.exceptionOrNull())?.let { throw it }
+        return mixed
     }
 
     private suspend fun <T> viewModelScopeAsync(inputs: List<String>, block: suspend (String) -> List<T>): List<List<T>> {
@@ -398,6 +455,9 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     companion object {
+        private const val ACCOUNT_PAGE = "foryou:account"
+        private const val LOCAL_PAGE = "foryou:local"
+
         /** По одному элементу из каждого списка по очереди — разнообразие вместо одного источника подряд. */
         fun <T : FeedItem> interleave(lists: List<List<T>>): List<T> {
             val out = ArrayList<T>()

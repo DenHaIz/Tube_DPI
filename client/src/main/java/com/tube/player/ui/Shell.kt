@@ -239,7 +239,8 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                     when (target) {
                         Tab.Home -> {
                             val feed = vm.homeFeed(vm.section)
-                            LaunchedEffect(vm.section) { feed.ensure() }
+                            // «Для вас» старше 2 часов (приложение долго висело в фоне) — обновить при возврате на главную.
+                            LaunchedEffect(vm.section) { feed.ensure(if (vm.section == HomeSection.ForYou) 2 * 3_600_000L else Long.MAX_VALUE) }
                             HomeScreen(vm.section, feed.state, { vm.section = it }, vm::open, feed::loadMore, feed::refresh, padding, hideShorts, reselect = vm.reselect) {
                                 UpdateBanner(update, onOpen = { sheet = Sheet.Update })
                             }

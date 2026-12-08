@@ -32,14 +32,16 @@ class Feed(
     private var next: Page? = null
     private var job: Job? = null
     private var started = false
+    private var startedAt = 0L
 
-    /** Загрузить первую страницу, если ещё не загружали. */
-    fun ensure() {
-        if (!started) refresh()
+    /** Загрузить первую страницу, если ещё не загружали (или загружали раньше, чем [maxAgeMs] назад). */
+    fun ensure(maxAgeMs: Long = Long.MAX_VALUE) {
+        if (!started || (!state.loading && System.currentTimeMillis() - startedAt > maxAgeMs)) refresh()
     }
 
     fun refresh() {
         started = true
+        startedAt = System.currentTimeMillis()
         job?.cancel()
         state = state.copy(loading = true, error = null)
         job = scope.launch {
@@ -81,6 +83,7 @@ class Feed(
         /** Готовый список — для превью и скриншотов. */
         fun of(scope: CoroutineScope, items: List<FeedItem>) = Feed(scope, { Paged(items, null) }).apply {
             started = true
+            startedAt = Long.MAX_VALUE // готовые данные не устаревают
             state = FeedState(items, loading = false, end = true)
         }
     }

@@ -355,4 +355,56 @@ class LogicTest {
             com.tube.player.youtube.thumbnailCandidates(v),
         )
     }
+
+    @Test
+    fun forYouChangesOnEveryRefresh() {
+        val mix = com.tube.player.ui.ForYouMix
+        val history = (0 until 30).map { "h$it" }
+        // Первое зерно — самое свежее просмотренное, остальные — разные от обновления к обновлению.
+        val picks = (0 until 20).map { mix.seeds(history, emptySet(), 3, kotlin.random.Random(it)) }
+        assertTrue(picks.all { it.first() == "h0" && it.size == 3 && it.distinct().size == 3 })
+        assertTrue("seeds never change", picks.map { it.toSet() }.distinct().size > 5)
+        // Следующие страницы — только новые зёрна; история кончилась — пусто.
+        assertTrue(mix.seeds(history, setOf("h0", "h1"), 3, kotlin.random.Random(1)).none { it == "h0" || it == "h1" })
+        assertEquals(emptyList<String>(), mix.seeds(listOf("a"), setOf("a"), 3, kotlin.random.Random(1)))
+
+        fun pad(id: String) = id.padEnd(11, '_')
+        fun v(id: String, channel: String = "c", at: Long = 0) = VideoItem("https://www.youtube.com/watch?v=" + id.padEnd(11, '_'), id, channelUrl = channel, uploadedAt = at)
+        val a = (1..8).map { v("a$it") }
+        val b = (1..8).map { v("b$it") }
+        val orders = (0 until 10).map { seed -> mix.mix(listOf(a, b), watched = setOf(pad("a2")), shown = setOf(pad("b1")), random = kotlin.random.Random(seed)).map { (it as VideoItem).id.trimEnd('_') } }
+        // Просмотренное убрано, показанное недавно — в самом конце, порядок меняется, а похожее остаётся в начале.
+        assertTrue(orders.all { "a2" !in it && it.last() == "b1" && it.size == 15 })
+        assertTrue("order never changes", orders.distinct().size > 3)
+        assertTrue(orders.all { it.take(8).count { id -> id in setOf("a1", "a3", "a4", "b2", "b3", "b4") } >= 5 })
+
+        // Свежие видео подписок: не старше 14 дней, не больше двух с канала, без просмотренных.
+        val day = 24 * 3_600_000L
+        val now = 100 * day
+        val subs = listOf(v("s1", "x", now - day), v("s2", "x", now - 2 * day), v("s3", "x", now - 3 * day), v("s4", "y", now - 30 * day), v("s5", "y", now - day))
+        val fresh = mix.freshFromSubscriptions(subs, watched = setOf(pad("s5")), now = now, random = kotlin.random.Random(0)).map { it.id.trimEnd('_') }.toSet()
+        assertEquals(setOf("s1", "s2"), fresh)
+    }
+
+    @Test
+    fun accountHomeContinuation() {
+        // Токен ленты — из continuationItemRenderer, а не из чипов-фильтров.
+        val root = JsonParser.`object`().from(
+            """{"contents":{"chips":[{"chipCloudChipRenderer":{"navigationEndpoint":{"continuationCommand":{"token":"chip"}}}}],
+               "items":[{"richItemRenderer":{}},{"continuationItemRenderer":{"continuationEndpoint":{"continuationCommand":{"token":"next"}}}}]}}""",
+        )
+        assertEquals("next", InnerTube.continuation(root))
+        assertNull(InnerTube.continuation(JsonParser.`object`().from("""{"contents":{}}""")))
+    }
+
+    @Test
+    fun shownStoreForgetsOldEntries() {
+        var time = 1_000L
+        val store = com.tube.player.ui.ShownStore(androidx.test.core.app.ApplicationProvider.getApplicationContext(), now = { time })
+        store.remember(listOf("a", "b"))
+        assertEquals(setOf("a", "b"), store.recent())
+        time += com.tube.player.ui.ShownStore.TTL_MS + 1
+        store.remember(listOf("c"))
+        assertEquals(setOf("c"), store.recent())
+    }
 }
