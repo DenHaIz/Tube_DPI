@@ -673,7 +673,13 @@ pub fn run() {
                     }
                 }
             });
-            tauri::async_runtime::spawn(watchdog(handle.clone(), st));
+            tauri::async_runtime::spawn(watchdog(handle.clone(), st.clone()));
+
+            // Окно создаётся здесь, а не из tauri.conf.json: нужна своя папка данных WebView2 (system::webview_dir).
+            let config = app.config().app.windows.first().cloned().expect("window config");
+            let data_dir = system::webview_dir(ELEVATED.load(Ordering::Relaxed));
+            st.log(format!("WebView2: {}", data_dir.display()));
+            tauri::WebviewWindowBuilder::from_config(&handle, &config)?.data_directory(data_dir).build()?;
 
             if !minimized {
                 show_window(&handle);

@@ -1,11 +1,10 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="28.6 26 56 56" width="1024" height="1024">
-  <defs>
-    <linearGradient id="g" x1="40" y1="34" x2="74" y2="74" gradientUnits="userSpaceOnUse">
-      <stop offset="0" stop-color="#E9DEFF"/>
-      <stop offset="0.5" stop-color="#BCA4F7"/>
-      <stop offset="1" stop-color="#8F72E3"/>
-    </linearGradient>
-  </defs>
-  <path d="M40,43 L40,65 Q40,76 49.52,70.49 L68.48,59.51 Q78,54 68.48,48.49 L49.52,37.51 Q40,32 40,43 Z" fill="none" stroke="#E6D3B3" stroke-width="7" stroke-linejoin="round"/>
-  <path d="M40,43 L40,65 Q40,76 49.52,70.49 L68.48,59.51 Q78,54 68.48,48.49 L49.52,37.51 Q40,32 40,43 Z" fill="url(#g)"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="10 8 88 92" width="1024" height="1024">
+  <!-- Tube DPI: щит (обход блокировок) с глобусом (сеть). Окантовка рисуется под заливкой. -->
+  <path d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" fill="none" stroke="#E6D3B3" stroke-width="8" stroke-linejoin="round"/>
+  <path d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" fill="#AE94F2"/>
+  <g fill="none" stroke="#FFFFFF" stroke-width="4.5" stroke-linecap="round">
+    <circle cx="54" cy="51" r="18"/>
+    <ellipse cx="54" cy="51" rx="7.5" ry="18"/>
+    <path d="M36.5 51 H71.5"/>
+  </g>
 </svg>
