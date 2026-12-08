@@ -8,9 +8,12 @@
 
 - **Движок** — `winws2.exe` из zapret2 (WinDivert, весь трафик системы: браузер, Discord, игры). **Стратегии** — из [Flowseal zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube) 2.0.0: приложение само разбирает их `general*.bat`, поэтому новые стратегии работают без изменений кода.
 - **Автоподбор и сторож** как в Android-версии: проверяются www.youtube.com (≥ 48 КБ — видно замедление), превью i.ytimg.com и настоящий видеоузел сети, удачные стратегии запоминаются; сторож раз в минуту проверяет YouTube и при сбое подбирает заново.
-- **Прокси для Telegram Desktop** — перенос [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) на Rust: MTProto на 127.0.0.1:1443 через WebSocket, кнопка «Открыть в Telegram» настраивает клиент.
-- Настройки Flowseal: YouTube WS, игровой фильтр, фильтр по IP, свои списки сайтов и исключений. Трей, запуск вместе с Windows без окна UAC, проверка конфликтов с zapret/GoodbyeDPI, проверка обновлений.
+- **Прокси для Telegram Desktop** — перенос [tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) на Rust: MTProto на 127.0.0.1:1443 через WebSocket, кнопка «Подключить Telegram» настраивает клиент.
+- **Простой интерфейс:** на главном экране два больших переключателя — «YouTube и Discord» и «Telegram», состояние проверок и выбор стратегии. Всё остальное — в настройках (шестерёнка): запуск вместе с Windows, автопочинка, обновления, а в свёрнутых разделах — «Дополнительно» (обход для видео YouTube WS, игры, обход по IP), «Списки сайтов», «Журнал», «О программе».
+- Трей, запуск вместе с Windows без окна UAC, проверка конфликтов с zapret/GoodbyeDPI, проверка обновлений. Логотип — пастельно-фиолетовый щит с глобусом.
 - Стек: Rust + Tauri 2 (окно — WebView2), установщик NSIS. Сторонние компоненты — `desktop/THIRD_PARTY.md`.
+
+**Установка:** `TubeDPI-X.Y.Z-setup.exe` из релиза или `TubeDPI-X.Y.Z-portable.zip` (распаковать и запустить `TubeDPI.exe`). Нужны права администратора — приложение попросит их само. Windows SmartScreen может предупредить о неизвестном издателе: «Подробнее → Выполнить в любом случае».
 
 Сборка: `. .\env.ps1`, затем `desktop\scripts\fetch-engine.ps1` (скачивает релиз Flowseal и проверяет SHA-256) и `cd desktop\src-tauri; cargo tauri build`.
 
