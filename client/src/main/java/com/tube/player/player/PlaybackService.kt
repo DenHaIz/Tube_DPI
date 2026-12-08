@@ -72,6 +72,7 @@ class PlaybackService : MediaSessionService() {
             (application as PlayerApp).container.playback.close()
             stopSelf()
         }
+        (application as PlayerApp).container.library.flushPending()
     }
 
     override fun onDestroy() {

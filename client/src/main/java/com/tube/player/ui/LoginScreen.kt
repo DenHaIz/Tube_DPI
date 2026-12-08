@@ -132,6 +132,16 @@ fun LoginScreen(proxyPort: Int?, onDone: (Account) -> Unit, onClose: () -> Unit,
                                     return null
                                 }
 
+                                // Окно входа — только для Google/YouTube: ссылки «Справка», «Конфиденциальность» и прочие
+                                // уходят в браузер, а не открываются здесь без адресной строки (фишинг в «своём» окне).
+                                override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
+                                    if (!request.isForMainFrame || loginHostAllowed(request.url)) return false
+                                    if (request.url.scheme == "https" || request.url.scheme == "http") {
+                                        runCatching { view.context.startActivity(android.content.Intent(android.content.Intent.ACTION_VIEW, request.url).addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
+                                    }
+                                    return true
+                                }
+
                                 override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                                     loading = true
                                 }
@@ -171,3 +181,9 @@ fun LoginScreen(proxyPort: Int?, onDone: (Account) -> Unit, onClose: () -> Unit,
         }
     }
 }
+
+private val GoogleHost = Regex("""(^|\.)(google\.[a-z]{2,3}(\.[a-z]{2})?|youtube\.com|gstatic\.com|googleusercontent\.com)$""")
+
+/** Страница, которую можно открыть в окне входа: https на доменах Google (включая региональные) и YouTube. */
+internal fun loginHostAllowed(url: android.net.Uri): Boolean =
+    url.scheme == "https" && GoogleHost.containsMatchIn(url.host.orEmpty().lowercase())

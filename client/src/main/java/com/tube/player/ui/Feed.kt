@@ -43,7 +43,7 @@ class Feed(
         started = true
         startedAt = System.currentTimeMillis()
         job?.cancel()
-        state = state.copy(loading = true, error = null)
+        state = state.copy(loading = true, loadingMore = false, error = null)
         job = scope.launch {
             try {
                 val page = first()
@@ -64,17 +64,27 @@ class Feed(
         state = state.copy(loadingMore = true)
         job = scope.launch {
             try {
-                val result = loader(page)
-                next = result.next
-                state = state.copy(
-                    items = (state.items + result.items).distinctBy { it.url },
-                    loadingMore = false,
-                    end = result.next == null || result.items.isEmpty(),
-                )
+                var current: Page? = page
+                var items = state.items
+                var end = false
+                // Страница без новых карточек (всё — повторы уже показанных) не должна останавливать ленту:
+                // подгрузка по прокрутке ждёт роста списка. Берём следующие, не больше трёх подряд.
+                for (attempt in 0 until 3) {
+                    val result = loader(current ?: break)
+                    current = result.next
+                    val merged = (items + result.items).distinctBy { it.url }
+                    val added = merged.size > items.size
+                    items = merged
+                    end = result.next == null || result.items.isEmpty()
+                    if (added || end) break
+                }
+                next = current
+                state = state.copy(items = items, loadingMore = false, end = end || current == null)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                state = state.copy(loadingMore = false, end = true)
+                // Разовый сбой не обрывает ленту навсегда: следующая прокрутка к концу попробует снова.
+                state = state.copy(loadingMore = false)
             }
         }
     }

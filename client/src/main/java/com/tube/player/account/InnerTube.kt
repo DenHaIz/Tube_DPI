@@ -6,6 +6,7 @@ import com.grack.nanojson.JsonParser
 import com.grack.nanojson.JsonWriter
 import com.tube.player.adblock.AdBlock
 import com.tube.player.net.Http
+import com.tube.player.net.limitedString
 import com.tube.player.youtube.ChannelItem
 import com.tube.player.youtube.FeedItem
 import com.tube.player.youtube.toFeedItem
@@ -115,7 +116,7 @@ class InnerTube(private val client: () -> OkHttpClient, private val account: () 
         client().newBuilder().followRedirects(false).followSslRedirects(false).build().newCall(request).execute().use { response ->
             if (response.code == 401 || response.code == 403) throw NotSignedIn()
             if (!response.isSuccessful) error("InnerTube $endpoint: HTTP ${response.code}")
-            JsonParser.`object`().from(response.body.string())
+            JsonParser.`object`().from(response.body.limitedString(20L shl 20))
         }
     }
 

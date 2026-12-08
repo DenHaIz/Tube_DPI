@@ -84,9 +84,18 @@ class PlayerController(
         // Старт после ~1 с буфера (по умолчанию 2,5 с), после остановки — 2 с; дальше копим до 50 с.
         .setLoadControl(
             androidx.media3.exoplayer.DefaultLoadControl.Builder()
-                // Слабое устройство (мало памяти) — копим не больше 30 с, чтобы не вытеснять остальное из памяти.
-                .setBufferDurationsMs(15_000, if (lowRam(context)) 30_000 else 50_000, 1_000, 2_000)
-                .setPrioritizeTimeOverSizeThresholds(true)
+                // Слабое устройство (мало памяти, в том числе ТВ-приставки с кучей 128–192 МБ, которые система
+                // «малопамятными» не считает) — до 30 с и не больше 32 МБ: 50 с видео 4K — это 100+ МБ в куче Java.
+                .apply {
+                    if (lowMemory(context)) {
+                        setBufferDurationsMs(15_000, 30_000, 1_000, 2_000)
+                        setTargetBufferBytes(32 * 1024 * 1024)
+                        setPrioritizeTimeOverSizeThresholds(false)
+                    } else {
+                        setBufferDurationsMs(15_000, 50_000, 1_000, 2_000)
+                        setPrioritizeTimeOverSizeThresholds(true)
+                    }
+                }
                 .build(),
         )
         .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
@@ -128,6 +137,7 @@ class PlayerController(
             }
 
             override fun onIsPlayingChanged(isPlaying: Boolean) {
+                playingNow = isPlaying
                 if (!isPlaying) savePosition()
             }
 
@@ -172,8 +182,12 @@ class PlayerController(
         }
     }
 
+    /** Мало памяти — «Авто» не выше 1080p: 4K-буфер и декодер не помещаются (вручную выбрать можно). */
+    private val lowMem = lowMemory(context)
+    private fun autoCap(): Int = if (lowMem) minOf(qualityCap(), 1080) else qualityCap()
+
     private fun prepare(details: VideoDetails, startMs: Long) {
-        val (source, kind) = runCatching { MediaSources.create(details, dataSource, qualityCap()) }.getOrElse { e ->
+        val (source, kind) = runCatching { MediaSources.create(details, dataSource, autoCap()) }.getOrElse { e ->
             _state.update { it.copy(details = details, item = details.item, loading = false, error = describe(e)) }
             return
         }
@@ -201,13 +215,17 @@ class PlayerController(
         }
     }
 
-    /** Раз в 250 мс: пропуск отрезков SponsorBlock, кнопка «Пропустить», сохранение позиции. */
+    /**
+     * Раз в 250 мс, пока видео идёт (на паузе — раз в 2 с): пропуск отрезков SponsorBlock, кнопка «Пропустить»,
+     * сохранение позиции раз в 30 с (и при паузе/закрытии) — история целиком переписывается на диск, чаще незачем.
+     */
     private fun startTicker() {
         tickJob?.cancel()
         tickJob = scope.launch {
             var ticks = 0
             while (isActive) {
-                delay(250)
+                delay(if (player.isPlaying) 250 else 2_000)
+                if (!player.isPlaying) continue
                 val state = _state.value
                 if (state.segments.isNotEmpty()) {
                     val actions = settings().sponsor
@@ -224,7 +242,7 @@ class PlayerController(
                     val button = SponsorBlock.forButton(state.segments, position, actions)
                     if (button != state.skipButton) _state.update { it.copy(skipButton = button) }
                 }
-                if (++ticks % 20 == 0 && player.isPlaying) savePosition()
+                if (++ticks % 120 == 0) savePosition()
             }
         }
     }
@@ -253,7 +271,7 @@ class PlayerController(
     fun setQuality(height: Int?) {
         val builder = player.trackSelectionParameters.buildUpon().clearOverridesOfType(C.TRACK_TYPE_VIDEO)
         if (height == null) {
-            val cap = qualityCap()
+            val cap = autoCap()
             builder.setMaxVideoSize(Int.MAX_VALUE, cap)
         } else {
             builder.setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
@@ -273,7 +291,7 @@ class PlayerController(
     private fun applyQualityCap() {
         player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_VIDEO)
-            .setMaxVideoSize(Int.MAX_VALUE, qualityCap())
+            .setMaxVideoSize(Int.MAX_VALUE, autoCap())
             .build()
     }
 
@@ -352,8 +370,11 @@ class PlayerController(
         val window = popup ?: PopupPlayer(context, player, onExpand = { onExpandPopup() }, onClose = { close() }).also { popup = it }
         // Сначала — в фон (системная анимация, видео в приложении ещё играет), потом — окно.
         onShown()
-        scope.launch {
+        popupJob?.cancel()
+        popupJob = scope.launch {
             delay(POPUP_HANDOVER_MS)
+            // Окно закрыли, пока шла передача (нажатие на уведомление, «закрыть»), — не показывать его снова.
+            if (_state.value.item == null) return@launch
             window.show()
             if (!player.isPlaying) player.play()
             delay(POPUP_HANDOVER_MS)
@@ -363,7 +384,14 @@ class PlayerController(
         return true
     }
 
+    private var popupJob: Job? = null
+
+    /** Видео играет — для других потоков (ExoPlayer читать можно только с главного). */
+    @Volatile var playingNow = false
+        private set
+
     fun hidePopup() {
+        popupJob?.cancel()
         popup?.hide()
         _state.update { it.copy(popup = false) }
     }
@@ -381,9 +409,14 @@ private const val POPUP_HANDOVER_MS = 220L
 /** Буферизация дольше этого при включённом воспроизведении — сигнал сторожу обхода. */
 private const val STALL_MS = 8_000L
 
-/** Устройство с малым объёмом памяти (система так помечает телефоны до ~2 ГБ). */
-private fun lowRam(context: android.content.Context): Boolean =
-    context.getSystemService(android.app.ActivityManager::class.java)?.isLowRamDevice == true
+/**
+ * Мало памяти для приложения: так помеченное системой устройство или куча не больше 192 МБ (`memoryClass`) —
+ * на 1–2 ГБ ТВ-приставках `isLowRamDevice` почти всегда false.
+ */
+fun lowMemory(context: android.content.Context): Boolean {
+    val am = context.getSystemService(android.app.ActivityManager::class.java) ?: return false
+    return am.isLowRamDevice || am.memoryClass <= 192
+}
 
 /** Подписи качества: «1080p», «720p60». */
 fun qualityLabel(height: Int, fps: Int = 0) = if (fps > 30) "${height}p$fps" else "${height}p"

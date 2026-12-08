@@ -229,8 +229,9 @@ class UpdateChecker(private val context: Context, private val source: UpdateSour
         var lastError: Exception? = null
         val sources: List<() -> Release?> = listOf<() -> Release?>(
             { fetchFromApi(latestUrl) },
-            // Через зеркало берём только версию и размер: контрольной суммой от зеркала проверять его же файл бессмысленно.
-            { fetchFromApi(API_MIRROR + latestUrl)?.copy(sha256 = null) },
+            // Через зеркало берём только версию: контрольной суммой от зеркала проверять его же файл бессмысленно,
+            // а неверный размер от него же браковал бы настоящий файл с любого источника («size mismatch» навсегда).
+            { fetchFromApi(API_MIRROR + latestUrl)?.copy(sha256 = null, apkSize = 0) },
             { fetchFromPage(latestPage) },
         ) + PAGE_MIRRORS.map { mirror -> { fetchFromPage(mirror + latestPage) } }
         for (source in sources) {

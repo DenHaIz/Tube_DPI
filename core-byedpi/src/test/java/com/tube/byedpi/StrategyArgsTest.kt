@@ -18,6 +18,16 @@ class StrategyArgsTest {
     fun strategyIdsAreUnique() {
         assertEquals(Strategies.all.size, Strategies.all.map { it.id }.toSet().size)
         assertTrue(Strategies.extended.size >= 50)
+        // id набора ByeByeDPI — по содержимому: не зависят от места строки в наборе.
+        assertTrue(Strategies.extended.all { it.id.matches(Regex("bbd_[0-9a-f]{8}")) })
+    }
+
+    @Test
+    fun obsoleteStrategiesAreGone() {
+        // QUIC к зарубежным адресам ТСПУ режет целиком, фейк www.google.com с августа 2026 узнаётся.
+        assertTrue(Strategies.builtIn.none { it.args.trimStart().startsWith("-Ku") || "www_google_com" in it.args })
+        // С byedpi от 2026-12-03 ssl_err (-As) срабатывает только на плохой ServerHello — одиночный -As не нужен.
+        assertTrue(Strategies.builtIn.none { Regex("""(^|\s)-As(\s|$)""").containsMatchIn(it.args) })
     }
 
     @Test

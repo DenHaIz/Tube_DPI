@@ -240,13 +240,15 @@ fun PlayerShell(vm: MainViewModel, actions: ShellActions, pip: Boolean, fullscre
                         Tab.Home -> {
                             val feed = vm.homeFeed(vm.section)
                             // «Для вас» старше 2 часов (приложение долго висело в фоне) — обновить при возврате на главную.
-                            LaunchedEffect(vm.section) { feed.ensure(if (vm.section == HomeSection.ForYou) 2 * 3_600_000L else Long.MAX_VALUE) }
+                            // Ключ — сама лента: после входа/выхода «Для вас» создаётся заново и тоже загружается.
+                            LaunchedEffect(feed) { feed.ensure(if (vm.section == HomeSection.ForYou) 2 * 3_600_000L else Long.MAX_VALUE) }
                             HomeScreen(vm.section, feed.state, { vm.section = it }, vm::open, feed::loadMore, feed::refresh, padding, hideShorts, reselect = vm.reselect) {
                                 UpdateBanner(update, onOpen = { sheet = Sheet.Update })
                             }
                         }
                         Tab.Subscriptions -> {
-                            LaunchedEffect(subscriptions.size, account) { vm.subscriptionsFeed.refresh() }
+                            // Каждый вход на вкладку не перекачивает RSS всех каналов: заново — только при изменении подписок/аккаунта.
+                            LaunchedEffect(subscriptions.size, account) { vm.openSubscriptions(subscriptions.size, account != null) }
                             SubscriptionsScreen(
                                 subscriptions, vm.subscriptionsFeed.state, account != null,
                                 onChannel = { vm.open(it) }, onOpen = vm::open, onRetry = vm.subscriptionsFeed::refresh,
@@ -508,7 +510,7 @@ private fun bypassDot(bypass: BypassStatus): Color {
     val dot by animateColorAsState(
         when (bypass) {
             is BypassStatus.Running -> when {
-                bypass.appOk == false -> colors.danger
+                bypass.whitelisted || bypass.appOk == false -> colors.danger
                 bypass.check?.ok == false || bypass.appOk == null -> colors.warning
                 else -> colors.accent
             }

@@ -80,8 +80,10 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
+        // Через контекст приложения: лямбда живёт в общем плеере дольше экрана — с `this` держала бы уничтоженную Activity.
+        val app = applicationContext
         container.playback.onExpandPopup = {
-            startActivity(Intent(applicationContext, MainActivity::class.java).setAction(ACTION_OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+            app.startActivity(Intent(applicationContext, MainActivity::class.java).setAction(ACTION_OPEN_PLAYER).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         }
         ContextCompat.registerReceiver(this, pipReceiver, IntentFilter(ACTION_PIP_TOGGLE), ContextCompat.RECEIVER_NOT_EXPORTED)
         lifecycleScope.launch {
@@ -289,6 +291,7 @@ class MainActivity : ComponentActivity() {
             container.playback.player.pause()
         }
         container.playback.savePosition()
+        container.library.flushPending()
     }
 
     override fun onDestroy() {

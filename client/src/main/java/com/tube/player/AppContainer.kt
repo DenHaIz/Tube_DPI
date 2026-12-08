@@ -86,7 +86,8 @@ class AppContainer(context: Context) {
     val innerTube: InnerTube by lazy { InnerTube({ http }) { accounts.account.value } }
 
     /** Плеер создаётся на главном потоке (ExoPlayer привязан к нему). */
-    val playback: PlayerController by lazy {
+    val playback: PlayerController get() = playbackLazy.value
+    private val playbackLazy = lazy {
         PlayerController(
             appContext, mainScope, repository, library, sponsorBlock, returnDislike, mediaDataSource,
             settings = { current },
@@ -99,8 +100,13 @@ class AppContainer(context: Context) {
     }
 
     /** Запуск обхода; смена порта byedpi сбрасывает пул соединений — новые пойдут через новый прокси. */
+    /** Видимых экранов приложения сейчас (считает PlayerApp). */
+    @Volatile var startedActivities = 0
+
     fun start() {
         bypass.httpClient = { http }
+        // Плеер не создаётся ради проверки (ExoPlayer — только на главном потоке): не создан — значит, не играет.
+        bypass.idle = { startedActivities == 0 && !(playbackLazy.isInitialized() && playback.playingNow) }
         bypass.start()
         scope.launch {
             proxy.endpoint.map { it?.port }.distinctUntilChanged().drop(1).collect { http.connectionPool.evictAll() }

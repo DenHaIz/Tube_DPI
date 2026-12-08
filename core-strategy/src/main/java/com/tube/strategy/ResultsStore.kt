@@ -91,7 +91,8 @@ class ResultsStore(context: Context) {
     private fun load(): Map<String, NetworkResults> = runCatching {
         val root = JSONObject(String(file.readFully()))
         // Ключи прошлых версий приводятся к нынешнему виду; совпавшие — берём более свежую запись.
-        root.keys().asSequence().map { normalizeKey(it) to decodeNetwork(root.getJSONObject(it)) }
+        // Одна битая сеть не обнуляет остальные.
+        root.keys().asSequence().mapNotNull { k -> runCatching { normalizeKey(k) to decodeNetwork(root.getJSONObject(k)) }.getOrNull() }
             .groupBy({ it.first }, { it.second })
             .mapValues { (_, list) -> list.maxBy { it.testedAt } }
     }.getOrDefault(emptyMap())

@@ -33,7 +33,8 @@ class PickOrderTest {
         assertTrue(list.size < Strategies.all.size)
         // Выбранные раньше стратегии остаются доступны по id.
         Strategies.all.forEach { assertEquals(it, Strategies.byId(it.id)) }
-        assertTrue(Strategies.candidates(blockUdp = false).any { it.args.trimStart().startsWith("-Ku") })
+        // QUIC-стратегий больше нет (ТСПУ режет QUIC к зарубежным адресам целиком) — и при открытом UDP.
+        assertTrue(Strategies.candidates(blockUdp = false).none { it.args.trimStart().startsWith("-Ku") })
     }
 
     @Test
@@ -60,7 +61,9 @@ class PickOrderTest {
 
     @Test
     fun oldResultsFadeAndGoogleFakesGoLast() {
-        val list = Strategies.candidates(true)
+        // Встроенных фейков google.com больше нет, но такие бывают в своей стратегии и в старых итогах.
+        val googleFake = com.tube.byedpi.Strategy("g", "G", "-d1 -f-1 -l @fake/tls_clienthello_www_google_com.bin -a1", "", "")
+        val list = Strategies.candidates(true).toMutableList().apply { add(5, googleFake) }
         val stale = list[25]
         val all = mapOf("wifi:x" to NetworkResults(scores = mapOf(stale.id to score(stale, true, now - 30 * day))))
         val ordered = AutoPick.order(list, all, "wifi:x", now)

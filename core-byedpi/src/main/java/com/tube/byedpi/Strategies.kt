@@ -37,13 +37,13 @@ object Strategies {
         ),
         Strategy(
             "disorder_md5", "DISORDER MD5",
-            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -As -d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -S -a1",
+            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -At,r,s -d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -S -a1",
             "Перемешивание вокруг SNI + MD5-подпись фейков. ТТК, Ростелеком, Tele2",
             "Shuffling around the SNI plus MD5-signed fakes. TTK, Rostelecom, Tele2",
         ),
         Strategy(
             "disorder_tlsrec", "DISORDER TLSREC",
-            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1 -As",
+            "-d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -d25+s -s30+s -d35+s -r1+s -S -a1",
             "Перемешивание и деление TLS-записи. Ростелеком, август 2026",
             "Shuffling plus TLS record split. Rostelecom, August 2026",
         ),
@@ -67,7 +67,7 @@ object Strategies {
         ),
         Strategy(
             "ttk", "TTK",
-            "-o1 -d1 -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -r1+s -S -a1 -As -s1 -d1 -s5+s -s10+s -s15+s -s20+s -S -a1",
+            "-o1 -d1 -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -r1+s -S -a1 -At,r,s -s1 -d1 -s5+s -s10+s -s15+s -s20+s -S -a1",
             "Три ступени с MD5-подписью фейков. ТТК",
             "Three tiers with MD5-signed fakes. TTK",
         ),
@@ -79,7 +79,7 @@ object Strategies {
         ),
         Strategy(
             "ntc_combo", "NTC COMBO",
-            "-Kt,h -H:\"googlevideo.com youtu.be ytimg.com youtubei.googleapis.com\" -d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1 -An -s1 -q1 -a1 -Y -Ar -a1 -s5 -o2 -At -f-1 -r1+s -a1 -As -s1 -o1+s -s-1 -a1 -An",
+            "-Kt,h -H:\"googlevideo.com youtu.be ytimg.com youtubei.googleapis.com\" -d1 -s1+s -s3+s -s6+s -s9+s -s12+s -s15+s -s20+s -s30+s -a1 -An -s1 -q1 -a1 -Y -Ar -a1 -s5 -o2 -At -f-1 -r1+s -a1 -At,r,s -s1 -o1+s -s-1 -a1 -An",
             "Многоступенчатая схема с ntc.party для Android",
             "Multi-tier scheme from ntc.party for Android",
         ),
@@ -100,18 +100,6 @@ object Strategies {
             "-d1 -f-1 -t4 -n $SNI -Qr -r1+s -a1",
             "То же с TTL 4 — если DPI стоит близко к абоненту",
             "Same with TTL 4 — when DPI sits close to the subscriber",
-        ),
-        Strategy(
-            "flowseal_fake", "FLOWSEAL FAKE",
-            "-d1 -f-1 -t6 -l @fake/tls_clienthello_www_google_com.bin -r1+s -a1",
-            "Как ALT10 у Flowseal: настоящий ClientHello google.com в роли фейка",
-            "Like Flowseal ALT10: a real google.com ClientHello as the fake",
-        ),
-        Strategy(
-            "flowseal_multisplit", "FLOWSEAL SPLIT",
-            "-f1 -t5 -l @fake/tls_clienthello_www_google_com.bin -s1 -s0+s -d3+s -r1+s -a1",
-            "Как general у Flowseal: фейк google.com в начале и разрезы по SNI",
-            "Like Flowseal general: a google.com fake first, then cuts at the SNI",
         ),
         Strategy(
             "flowseal_hostfake", "FLOWSEAL HOSTFAKE",
@@ -136,12 +124,6 @@ object Strategies {
             "-b 65536 -o1 -d3 -s8 -s8+s -o30+s -r26+s -T5 -a1 -At -d1 -f-1 -Qo -n $SNI -t5 -a1",
             "OOB и деление записи; при сбое — фейк-копия ClientHello",
             "OOB plus record split; on failure, a fake copy of the ClientHello",
-        ),
-        Strategy(
-            "quic_fake", "QUIC FAKE",
-            "-Ku -a6 -l @fake/quic_initial_www_google_com.bin -An -d1 -d3+s -s6+s -d9+s -s12+s -d15+s -s20+s -r1+s -a1",
-            "Для режима «QUIC через прокси»: фейковый QUIC Initial google.com ×6",
-            "For “QUIC through proxy”: fake google.com QUIC Initial ×6",
         ),
         // Ноябрь 2026: возможности byedpi, которых не было в списке, и аналоги свежих general*.bat у Flowseal.
         Strategy(
@@ -182,13 +164,13 @@ object Strategies {
         ),
         Strategy(
             "fake_ttl_auto", "FAKE TTL AUTO",
-            "-d1 -f-1 -n $SNI -Qr -t8 -r1+s -a1 -At,s -d1 -f-1 -n $SNI -Qr -t5 -r1+s -a1 -At,s -d1 -f-1 -n $SNI -Qr -t3 -r1+s -a1",
+            "-d1 -f-1 -n $SNI -Qr -t8 -r1+s -a1 -At,r,s -d1 -f-1 -n $SNI -Qr -t5 -r1+s -a1 -At,r,s -d1 -f-1 -n $SNI -Qr -t3 -r1+s -a1",
             "Фейк с TTL 8, 5, 3: подошедший запоминается для каждого адреса",
             "Fake with TTL 8, 5, 3: the one that works is remembered per address",
         ),
         Strategy(
             "orig_ttl_auto", "FAKE ORIG TTL AUTO",
-            "-d1 -f-1 -Qo -n $SNI -t7 -a1 -At,s -d1 -f-1 -Qo -n $SNI -t4 -a1 -At,s -d1 -f-1 -Qo -n $SNI -t2 -a1",
+            "-d1 -f-1 -Qo -n $SNI -t7 -a1 -At,r,s -d1 -f-1 -Qo -n $SNI -t4 -a1 -At,r,s -d1 -f-1 -Qo -n $SNI -t2 -a1",
             "Копия ClientHello с TTL 7, 4, 2 и запоминанием",
             "ClientHello copy with TTL 7, 4, 2, remembered per address",
         ),
@@ -268,12 +250,6 @@ object Strategies {
             "Bypass only for YouTube domains, everything else untouched",
         ),
         Strategy(
-            "quic_fake_low", "QUIC FAKE LOW",
-            "-Ku -a10 -t4 -l @fake/quic_initial_www_google_com.bin -An -d1 -f-1 -Qo -n $SNI -t5",
-            "QUIC: 10 фейков с TTL 4; TCP — копия ClientHello",
-            "QUIC: 10 fakes at TTL 4; TCP gets a ClientHello copy",
-        ),
-        Strategy(
             "slow_split", "SLOW SPLIT",
             "-Z -z 150 -s1 -s0+s -s0+sm -s0+se -a1",
             "Части уходят с паузой 150 мс — DPI не успевает собрать запрос",
@@ -284,7 +260,9 @@ object Strategies {
     /** Набор ByeByeDPI: проверяется при автоподборе, в списке показываются только сработавшие. */
     val extended: List<Strategy> = ByeByeDpiPack.lines.mapIndexed { i, args ->
         val n = (i + 1).toString().padStart(2, '0')
-        Strategy("bbd_$n", "BBD $n", args, "Из набора ByeByeDPI", "From the ByeByeDPI set")
+        // id — по содержимому: при обновлении набора номер строки начинает значить другую стратегию, а id выбранной
+        // раньше просто не находится (ResultsStore хранит её аргументы, и она работает как прежде).
+        Strategy("bbd_" + args.hashCode().toUInt().toString(16).padStart(8, '0'), "BBD $n", args, "Из набора ByeByeDPI", "From the ByeByeDPI set")
     }
 
     val all: List<Strategy> get() = builtIn + extended

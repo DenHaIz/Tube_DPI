@@ -54,6 +54,8 @@ class StrategyWatchdog(
     /** Сигналы о сбоях в живом трафике приложения; null — только по расписанию (VPN). */
     private val trouble: Flow<Unit>? = null,
     private val checkIntervalMs: Long = CHECK_INTERVAL_MS,
+    /** Приложение без дела (свёрнуто, ничего не играет): плановые проверки пропускаются, сбои — по-прежнему будят. */
+    private val idle: () -> Boolean = { false },
     private val onSwitch: suspend (Strategy, SwitchReason) -> Unit,
 ) {
     /** Запасная стратегия: что, когда проверена и в какой сети. */
@@ -104,7 +106,7 @@ class StrategyWatchdog(
                 deadline = now + BUSY_RECHECK_MS
                 continue
             }
-            if (!settings.watchdog()) {
+            if (!settings.watchdog() || (woke == Wake.Timer && idle())) {
                 deadline = now + checkIntervalMs
                 continue
             }
@@ -142,6 +144,7 @@ class StrategyWatchdog(
             val ok = checks.all { it.ok || it.bytes >= SLOW_OK_BYTES }
             onStatus(WatchdogStatus(lastCheckAt, ok))
             if (ok) {
+                autoPick.clearWhitelist()
                 failures = 0
                 quietUntil = 0
                 results.update(key) {
@@ -154,6 +157,13 @@ class StrategyWatchdog(
             if (!internetAvailable()) {
                 // Интернета нет вовсе — менять нечего; появится — сработает смена сети или следующая проверка.
                 deadline = System.currentTimeMillis() + OFFLINE_RECHECK_MS
+                quietUntil = deadline
+                continue
+            }
+            // Белый список: стратегия не виновата — не помечать её и не искать замену, проверять снова через 2 мин.
+            if (autoPick.checkWhitelist()) {
+                failures = 0
+                deadline = System.currentTimeMillis() + WHITELIST_RECHECK_MS
                 quietUntil = deadline
                 continue
             }
@@ -270,6 +280,7 @@ class StrategyWatchdog(
         const val CHECK_INTERVAL_MS = 10 * 60_000L
         private const val RECHECK_MS = 4_000L
         private const val OFFLINE_RECHECK_MS = 60_000L
+        private const val WHITELIST_RECHECK_MS = 2 * 60_000L
         private const val TROUBLE_GAP_MS = 20_000L
         private const val PICK_MIN_GAP_MS = 5 * 60_000L
         private const val NETWORK_SETTLE_MS = 2_000L

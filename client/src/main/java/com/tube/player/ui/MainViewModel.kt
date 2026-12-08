@@ -212,6 +212,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
 
     // Подписки
     val subscriptionsFeed = Feed(viewModelScope, { Paged(subscriptionVideos(), null) })
+    private var subscriptionsKey: Pair<Int, Boolean>? = null
+
+    /** Вкладка «Подписки» открыта: обновить, если изменились подписки или вход, иначе — если лента старше 15 мин. */
+    fun openSubscriptions(count: Int, signedIn: Boolean) {
+        val key = count to signedIn
+        if (key != subscriptionsKey) {
+            subscriptionsKey = key
+            subscriptionsFeed.refresh()
+        } else {
+            subscriptionsFeed.ensure(15 * 60_000L)
+        }
+    }
 
     /** Лента подписок: с аккаунтом — от YouTube; без — RSS каждого канала (до 6 параллельно), по дате. */
     private suspend fun subscriptionVideos(): List<FeedItem> {
@@ -236,7 +248,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     // Каналы и плейлисты
-    private val channels = mutableMapOf<String, ChannelModel>()
+    // Открытые каналы и плейлисты — последние 12 (с загруженными страницами): за долгий вечер на ТВ не копятся.
+    private val channels = lru<String, ChannelModel>(12)
 
     fun channel(url: String): ChannelModel = channels.getOrPut(url) { ChannelModel(url).also { it.feed = channelFeed(it) } }
 
@@ -273,7 +286,7 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         model.feed = channelFeed(model).also { it.refresh() }
     }
 
-    private val playlists = mutableMapOf<String, Feed>()
+    private val playlists = lru<String, Feed>(12)
     var playlistHeaders = mutableStateOf<Map<String, PlaylistItem>>(emptyMap())
 
     fun playlist(url: String): Feed = playlists.getOrPut(url) {
@@ -457,6 +470,11 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     companion object {
         private const val ACCOUNT_PAGE = "foryou:account"
         private const val LOCAL_PAGE = "foryou:local"
+
+        /** Словарь, который забывает давно не использованное сверх [max] записей. */
+        fun <K, V> lru(max: Int): MutableMap<K, V> = object : LinkedHashMap<K, V>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<K, V>?) = size > max
+        }
 
         /** По одному элементу из каждого списка по очереди — разнообразие вместо одного источника подряд. */
         fun <T : FeedItem> interleave(lists: List<List<T>>): List<T> {

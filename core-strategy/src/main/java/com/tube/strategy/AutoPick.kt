@@ -7,6 +7,7 @@ import com.tube.byedpi.Strategy
 import com.tube.byedpi.StrategyScore
 import com.tube.byedpi.StrategyTester
 import com.tube.byedpi.TestEvent
+import com.tube.byedpi.Whitelist
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -90,6 +91,25 @@ class AutoPick(
 
     val running: Boolean get() = busy.get()
 
+    /**
+     * С какого момента сеть в режиме белого списка ([Whitelist]) — YouTube недоступен никакой стратегией;
+     * null — не в нём. Подбор в этом режиме не перебирает стратегии, сторож не считает их сломанными.
+     */
+    private val _whitelisted = MutableStateFlow<Long?>(null)
+    val whitelisted: StateFlow<Long?> = _whitelisted.asStateFlow()
+
+    /** Проверить режим белого списка и запомнить итог. true — сеть в нём. */
+    suspend fun checkWhitelist(): Boolean {
+        val whitelisted = Whitelist.check().whitelisted
+        _whitelisted.update { if (whitelisted) it ?: System.currentTimeMillis() else null }
+        return whitelisted
+    }
+
+    /** Обход сработал — значит, белого списка нет. */
+    fun clearWhitelist() {
+        _whitelisted.value = null
+    }
+
     /** Подбор в фоне (в своём scope — переживает перезапуск сторожа). null — подбор уже идёт. */
     fun start(background: Boolean = false, onWorking: (suspend (StrategyScore) -> Unit)? = null): Job? {
         if (running) return null
@@ -119,7 +139,8 @@ class AutoPick(
         } finally {
             lastFinishedAt = System.currentTimeMillis()
             lastFoundWorking = ranking.any { it.works }
-            backoffMs = if (lastFoundWorking) MIN_BACKOFF_MS else (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
+            // Белый список — проверка дешёвая (без перебора), повторяется часто: ограничения снимают без предупреждения.
+            backoffMs = if (lastFoundWorking || _whitelisted.value != null) MIN_BACKOFF_MS else (backoffMs * 2).coerceAtMost(MAX_BACKOFF_MS)
             isBackground = false
             active = null
             busy.set(false)
@@ -136,6 +157,10 @@ class AutoPick(
         val tester = tester()
         _progress.value = TestProgress(running = true, total = candidates.size, background = background)
         try {
+            if (checkWhitelist()) {
+                log.value = listOf("network: $key", "whitelist mode: domestic sites reachable, foreign addresses are not — no strategy can help")
+                return emptyList()
+            }
             val systemDns = withContext(Dispatchers.IO) { tester.systemDnsResolves() }
             val saved = results.of(key)
             LocalDns.shared().prefetch(LocalDns.YouTubeHosts + LocalDns.videoCluster(saved?.videoHost))

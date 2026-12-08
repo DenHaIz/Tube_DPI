@@ -234,7 +234,16 @@ fun BypassSheet(
             BypassStatus.Off -> Triple(colors.textTertiary, tr("Выключен", "Off"), tr("Соединения напрямую", "Direct connections"))
             BypassStatus.Starting -> Triple(colors.warning, tr("Запускается", "Starting"), null)
             is BypassStatus.Failed -> Triple(colors.danger, tr("Ошибка", "Error"), status.message)
-            is BypassStatus.Running -> Triple(
+            is BypassStatus.Running -> if (status.whitelisted) Triple(
+                colors.danger,
+                tr("Белый список", "Whitelist mode"),
+                tr(
+                    "Сеть пропускает только разрешённые российские сайты — до YouTube не доходит ни один пакет, обход тут бессилен. " +
+                        "Поможет Wi-Fi или VPN с внешним сервером. Проверяю каждые 2 минуты и включусь сам, когда ограничение снимут.",
+                    "The network only lets through approved Russian sites — no packet reaches YouTube, so unblocking can't help. " +
+                        "Use Wi-Fi or a VPN with an external server. Re-checking every 2 minutes; will resume by itself once lifted.",
+                ),
+            ) else Triple(
                 when {
                     status.appOk == false -> colors.danger
                     status.check?.ok == false -> colors.warning
@@ -257,8 +266,8 @@ fun BypassSheet(
                     Spacer(Modifier.size(8.dp))
                     Text(title, style = MaterialTheme.typography.titleLarge, color = colors.textPrimary)
                 }
-                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 3)
-                if (status is BypassStatus.Running) {
+                if (subtitle != null) Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, maxLines = 6)
+                if (status is BypassStatus.Running && !status.whitelisted) {
                     val description = Strategies.byId(status.strategy.id)?.let { lang.pick(it.descriptionRu, it.descriptionEn) }
                     if (!description.isNullOrBlank()) Text(description, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, modifier = Modifier.padding(top = 4.dp))
                 }

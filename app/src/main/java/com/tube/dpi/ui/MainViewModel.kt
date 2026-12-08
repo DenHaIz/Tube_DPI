@@ -53,6 +53,8 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
     val watchdogEnabled: StateFlow<Boolean> = settings.watchdog.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val checkUpdates: StateFlow<Boolean> = settings.checkUpdates.stateIn(viewModelScope, SharingStarted.Eagerly, true)
     val watchdog = TunnelState.watchdog
+    /** Сеть в режиме белого списка (с какого момента) — YouTube недоступен никакой стратегией. */
+    val whitelisted: StateFlow<Long?> = container.autoPick.whitelisted
 
     /** Текущая сеть и сохранённые для неё результаты подбора. */
     val network: StateFlow<NetworkId?> = container.network.current

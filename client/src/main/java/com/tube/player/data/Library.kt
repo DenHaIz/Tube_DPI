@@ -34,7 +34,8 @@ class JsonListStore<T>(
     private val decode: (JSONObject) -> T?,
     private val delayMs: Long = 800,
 ) {
-    private val file = AtomicFile(File(dir, name))
+    private val base = File(dir, name)
+    private val file = AtomicFile(base)
     private val _items = MutableStateFlow(load())
     val items: StateFlow<List<T>> = _items.asStateFlow()
     private val scheduled = AtomicBoolean(false)
@@ -52,6 +53,11 @@ class JsonListStore<T>(
 
     fun flush() = write(_items.value)
 
+    /** Записать отложенное сейчас (в фоне) — перед тем как процесс могут убить. */
+    fun flushPending() {
+        if (scheduled.get()) Writer.execute { write(_items.value) }
+    }
+
     private fun write(list: List<T>) = synchronized(file) {
         var out: java.io.FileOutputStream? = null
         try {
@@ -63,10 +69,22 @@ class JsonListStore<T>(
         }
     }
 
-    private fun load(): List<T> = runCatching {
-        val array = JSONArray(String(file.readFully()))
-        (0 until array.length()).mapNotNull { decode(array.getJSONObject(it)) }
-    }.getOrDefault(emptyList())
+    /**
+     * Битая запись пропускается, а не обнуляет весь список. Файл не читается совсем — он откладывается
+     * в `.corrupt` (не затирается следующей записью): история и подписки не пропадают без следа.
+     */
+    private fun load(): List<T> {
+        if (!base.exists()) return emptyList()
+        return try {
+            val array = JSONArray(String(file.readFully()))
+            (0 until array.length()).mapNotNull { i -> array.optJSONObject(i)?.let { runCatching { decode(it) }.getOrNull() } }
+        } catch (_: java.io.FileNotFoundException) {
+            emptyList()
+        } catch (_: Exception) {
+            runCatching { base.copyTo(File(base.parentFile, base.name + ".corrupt"), overwrite = true) }
+            emptyList()
+        }
+    }
 
     companion object {
         private val Writer = Executors.newSingleThreadScheduledExecutor { r -> Thread(r, "library-writer").apply { isDaemon = true } }
@@ -83,6 +101,9 @@ class Library(context: Context) {
     /** Понравившиеся (лайк работает и без аккаунта; при входе — ещё и на YouTube). */
     val liked = JsonListStore(dir, "liked.json", ::encodeVideo, ::decodeVideo)
     val disliked = JsonListStore(dir, "disliked.json", { JSONObject().put("id", it) }, { it.optString("id").ifEmpty { null } })
+
+    /** Экран ушёл в фон или задачу смахнули — дописать изменения последних 800 мс (позиция, подписка, лайк). */
+    fun flushPending() = listOf(history, subscriptions, searches, liked, disliked).forEach { it.flushPending() }
 
     fun isLiked(id: String) = liked.items.value.any { it.id == id }
     fun isDisliked(id: String) = id in disliked.items.value

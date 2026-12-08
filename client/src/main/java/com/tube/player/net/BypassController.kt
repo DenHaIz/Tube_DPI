@@ -17,6 +17,7 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -29,7 +30,15 @@ sealed interface BypassStatus {
      * [check] — сторож (пробы прямо через byedpi), [appOk] — настоящий запрос приложения через OkHttp
      * (тот же путь, что у ленты и видео); null — ещё не проверяли.
      */
-    data class Running(val strategy: Strategy, val port: Int, val check: WatchdogStatus? = null, val appOk: Boolean? = null, val appError: String? = null) : BypassStatus
+    data class Running(
+        val strategy: Strategy,
+        val port: Int,
+        val check: WatchdogStatus? = null,
+        val appOk: Boolean? = null,
+        val appError: String? = null,
+        /** Сеть в режиме белого списка ([com.tube.byedpi.Whitelist]): YouTube недоступен никакой стратегией. */
+        val whitelisted: Boolean = false,
+    ) : BypassStatus
     data class Failed(val message: String) : BypassStatus
 }
 
@@ -48,7 +57,10 @@ class BypassController(
     private val scope: CoroutineScope,
 ) {
     private val _status = MutableStateFlow<BypassStatus>(BypassStatus.Starting)
-    val status: StateFlow<BypassStatus> = _status.asStateFlow()
+    /** Для экрана: состояние обхода с отметкой белого списка (её ставят подбор и сторож). */
+    val status: StateFlow<BypassStatus> = kotlinx.coroutines.flow.combine(_status, autoPick.whitelisted) { s, w ->
+        if (s is BypassStatus.Running && w != null) s.copy(whitelisted = true) else s
+    }.stateIn(scope, kotlinx.coroutines.flow.SharingStarted.Eagerly, BypassStatus.Starting)
 
     private val lock = Mutex()
     private var watchdog: Job? = null
@@ -75,6 +87,8 @@ class BypassController(
 
     /** Перезапуски упавшего byedpi: время каждого — чтобы заметить, что стратегия падает раз за разом. */
     private val restarts = ArrayDeque<Long>()
+    /** Порт, смерть процесса на котором уже обрабатывается (под замком [restarts]). */
+    private var deadPort: Int? = null
 
     /**
      * byedpi с [strategy] на [port] умер. Перезапуск той же стратегии — только если этот порт всё ещё текущий
@@ -83,6 +97,12 @@ class BypassController(
      * считается сломанной в этой сети и ищется замена.
      */
     private fun processDied(strategy: Strategy, port: Int) {
+        // Одна смерть процесса — один перезапуск: пока он не поднят, о «сбое» сообщают десятки запросов разом
+        // (превью, лента), и каждый засчитывался бы как новое падение — рабочая стратегия считалась «сломанной».
+        synchronized(restarts) {
+            if (deadPort == port) return
+            deadPort = port
+        }
         liveness?.cancel()
         scope.launch {
             val now = System.currentTimeMillis()
@@ -211,12 +231,16 @@ class BypassController(
                 // Плеер открывают ради видео — проверяем сразу, а не через 15 с, как в VPN.
                 firstCheckMs = 3_000,
                 trouble = trouble,
+                idle = idle,
             ) { next, _ ->
                 // Новый прокси поднимается в отдельной корутине: эта (сторож) будет отменена при перезапуске.
                 scope.launch { choose(next.id, auto = true) }
             }.run()
         }
     }
+
+    /** Приложение без дела: ни одного видимого экрана и ничего не играет (задаёт AppContainer). */
+    @Volatile var idle: () -> Boolean = { false }
 
     /** Порт работающего byedpi для ProxySelector; null — соединения напрямую. */
     val port: Int? get() = proxy.port
@@ -232,6 +256,8 @@ class BypassController(
     private suspend fun checkAppPath(port: Int) {
         val client = httpClient ?: return
         while (true) {
+            // Без дела (свёрнуто, ничего не играет) — не проверять: сеть и батарея ТВ-приставки дороже.
+            while (idle()) kotlinx.coroutines.delay(60_000L)
             val result = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                 runCatching {
                     client().newCall(okhttp3.Request.Builder().url("https://www.youtube.com/generate_204").build()).execute().use { it.code in 200..399 }

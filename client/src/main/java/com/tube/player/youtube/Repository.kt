@@ -361,7 +361,8 @@ class Repository(downloader: Downloader, language: String = "ru", country: Strin
                 descriptionHtml = description.type == Description.Type.HTML,
                 likes = info.likeCount,
                 subscribers = info.uploaderSubscriberCount,
-                related = info.relatedItems.mapNotNull { it.toFeedItem() },
+                // Без повторов: ссылка — ключ строки в списке похожих, повтор уронил бы экран.
+                related = info.relatedItems.mapNotNull { it.toFeedItem() }.distinctBy { it.url },
                 chapters = info.streamSegments.map { Chapter(it.title, it.startTimeSeconds) },
                 ageLimit = info.ageLimit,
                 info = info,

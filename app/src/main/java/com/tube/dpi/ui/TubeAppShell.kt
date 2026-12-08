@@ -207,6 +207,7 @@ private fun StatusText(vm: MainViewModel, status: TunnelStatus, actions: ShellAc
     val lang = LocalLanguage.current
     val traffic by vm.traffic.collectAsStateWithLifecycle()
     val watchdog by vm.watchdog.collectAsStateWithLifecycle()
+    val whitelisted by vm.whitelisted.collectAsStateWithLifecycle()
     AnimatedContent(status, transitionSpec = { fadeIn(Motion.snappy()) togetherWith fadeOut(Motion.snappy()) }, label = "status") { st ->
         Column(Modifier.fillMaxWidth(), horizontalAlignment = Alignment.CenterHorizontally) {
             val title = when (st) {
@@ -226,7 +227,18 @@ private fun StatusText(vm: MainViewModel, status: TunnelStatus, actions: ShellAc
                 Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = colors.textSecondary, textAlign = TextAlign.Center, maxLines = 2, modifier = Modifier.padding(top = 2.dp))
             }
             val check = watchdog
-            if (st is TunnelStatus.Running && check != null) {
+            if (st is TunnelStatus.Running && whitelisted != null) {
+                Text(
+                    tr(
+                        "✕ Белый список: сеть пропускает только разрешённые российские сайты, обход бессилен. Поможет Wi-Fi или VPN с внешним сервером.",
+                        "✕ Whitelist mode: the network only lets approved Russian sites through; unblocking can't help. Use Wi-Fi or a VPN with an external server.",
+                    ),
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = colors.danger,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier.padding(top = 2.dp),
+                )
+            } else if (st is TunnelStatus.Running && check != null) {
                 Text(
                     if (check.ok) tr("✓ YouTube доступен · ${lang.ago(check.checkedAt)}", "✓ YouTube reachable · ${lang.ago(check.checkedAt)}")
                     else tr("✕ YouTube не отвечает — ищу замену", "✕ YouTube not responding — finding a fix"),

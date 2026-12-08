@@ -7,7 +7,6 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
 import java.security.MessageDigest
-import java.util.concurrent.ConcurrentHashMap
 
 /** Что делать с отрезком категории. */
 enum class SegmentAction { Skip, Button, Show, Off }
@@ -37,7 +36,8 @@ data class Segment(val category: SponsorCategory, val startMs: Long, val endMs: 
  * а мы выбираем своё из ответа.
  */
 class SponsorBlock(private val client: () -> OkHttpClient) {
-    private val cache = ConcurrentHashMap<String, List<Segment>>()
+    /** Отрезки последних 200 видео. */
+    private val cache: MutableMap<String, List<Segment>> = java.util.Collections.synchronizedMap(com.tube.player.ui.MainViewModel.lru(200))
 
     suspend fun segments(videoId: String): List<Segment> {
         cache[videoId]?.let { return it }
