@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="10 8 88 92" width="1024" height="1024">
-  <!-- Tube DPI: щит (обход блокировок) с глобусом (сеть). Тонкая белая окантовка рисуется под заливкой. -->
-  <path d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" fill="none" stroke="#FFFFFF" stroke-width="9" stroke-linejoin="round"/>
+  <!-- Tube DPI: щит (обход блокировок) с глобусом (сеть). Белая окантовка рисуется под заливкой. -->
+  <path d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linejoin="round"/>
   <path d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" fill="#9683DC"/>
   <g fill="none" stroke="#FFFFFF" stroke-width="6" stroke-linecap="round">
     <circle cx="54" cy="51" r="18"/>
