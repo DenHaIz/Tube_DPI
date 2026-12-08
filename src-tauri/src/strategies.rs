@@ -180,7 +180,7 @@ pub fn build_args(paths: &Paths, id: &str, opts: &Options) -> anyhow::Result<Vec
         .replace("%YoutubeWSProfile%", &ws_profile);
     if let Some(i) = line.find('%') {
         let rest = &line[i..];
-        anyhow::bail!("неизвестная переменная в {id}.bat: {}", &rest[..rest.len().min(30)]);
+        anyhow::bail!("неизвестная переменная в {id}.bat: {}", rest.chars().take(30).collect::<String>());
     }
     Ok(tokenize(&line))
 }
@@ -190,7 +190,8 @@ fn extract_command(text: &str) -> Option<String> {
     let mut lines = text.lines();
     let first = loop {
         let line = lines.next()?;
-        let lower = line.to_lowercase();
+        // to_ascii_lowercase не меняет длину строки в байтах: индекс годится для исходной строки.
+        let lower = line.to_ascii_lowercase();
         if let Some(i) = lower.find("winws2.exe\"") {
             break line[i + "winws2.exe\"".len()..].to_string();
         }

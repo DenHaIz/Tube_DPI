@@ -301,8 +301,11 @@ async fn check_for_update(app: &AppHandle, st: &Arc<App>) {
             st.log(format!("доступна версия {}", info.version));
             *st.update.lock().unwrap() = Some(info);
             st.changed();
-            let auto = st.settings.lock().unwrap().auto_update;
-            if auto && INSTALLED.load(Ordering::Relaxed) && st.picking.lock().unwrap().is_none() {
+            let auto = {
+                let s = st.settings.lock().unwrap();
+                s.auto_update && s.skip_auto_update.as_deref() != st.update.lock().unwrap().as_ref().map(|u| u.version.as_str())
+            };
+            if auto && can_self_update() && st.picking.lock().unwrap().is_none() {
                 if let Err(e) = install_update_now(app, st).await {
                     st.notice(format!("Обновление не установилось: {e}"));
                 }
@@ -311,6 +314,12 @@ async fn check_for_update(app: &AppHandle, st: &Arc<App>) {
         Ok(None) => *st.update.lock().unwrap() = None,
         Err(e) => st.log(format!("проверка обновлений: {e}")),
     }
+}
+
+/// Ставить обновление само можно только установленной в Program Files версии с правами администратора:
+/// в папку, куда пишут обычные пользователи, установщик могли бы подменить.
+fn can_self_update() -> bool {
+    INSTALLED.load(Ordering::Relaxed) && ELEVATED.load(Ordering::Relaxed) && system::in_program_files()
 }
 
 async fn install_update_now(app: &AppHandle, st: &Arc<App>) -> Result<(), String> {
@@ -344,12 +353,14 @@ async fn install_update_now(app: &AppHandle, st: &Arc<App>) -> Result<(), String
     };
     *st.updating.lock().unwrap() = Some("Устанавливаю…".into());
     st.changed();
-    st.log("обновление: ставлю и перезапускаю");
-    if let Err(e) = update::run_installer(&setup) {
+    st.log("обновление: закрываюсь, помощник ставит новую версию и запускает её");
+    let minimized = app.get_webview_window("main").is_none_or(|w| !w.is_visible().unwrap_or(false));
+    if let Err(e) = update::run_installer(&setup, &info.version, minimized) {
         *st.updating.lock().unwrap() = None;
         st.changed();
         return Err(e.to_string());
     }
+    // winws2 и прокси останавливаются сразу: их файлы и порт освобождаются до установки.
     st.cancel.store(true, Ordering::Relaxed);
     st.stop();
     tg_stop(st);
@@ -377,7 +388,7 @@ async fn install_or_open_update(app: &AppHandle, st: &Arc<App>) -> Result<(), St
         None => return Err("обновлений нет".into()),
     };
     // Портативная версия или GitHub не дал контрольную сумму — без проверки не ставим, открываем релиз.
-    if !INSTALLED.load(Ordering::Relaxed) || !verified {
+    if !can_self_update() || !verified {
         system::open(&url);
         return Ok(());
     }
@@ -524,6 +535,8 @@ fn restart_current(st: &Arc<App>) -> Result<(), String> {
 fn set_ipset(mode: IpsetMode, st: AppState) -> Result<(), String> {
     strategies::set_ipset_mode(&st.paths, mode).map_err(|e| e.to_string())?;
     *st.ipset.lock().unwrap() = strategies::ipset_mode(&st.paths);
+    st.settings.lock().unwrap().ipset = Some(mode);
+    st.save();
     restart_current(st.inner())
 }
 
@@ -586,6 +599,7 @@ async fn set_flag(name: String, value: bool, app: AppHandle, st: AppState<'_>) -
             .await
             .map_err(|e| e.to_string())?
             .map_err(|e| e.to_string())?;
+            st.settings.lock().unwrap().autostart = value;
         }
         "telegram" => set_telegram(&app, &st, value),
         _ => return Err(format!("неизвестная настройка {name}")),
@@ -861,13 +875,15 @@ fn title(id: &str) -> String {
 // ---------- Сторож ----------
 
 /// Раз в минуту: перезапуск упавшего winws2 и обновление трея. Автосмена стратегии (настройка watchdog):
-/// YouTube и Discord проверяются раз в 3 минуты, после сбоя — каждую минуту; два сбоя подряд — переподбор.
+/// YouTube и Discord проверяются раз в 5 минут, после сбоя — каждую минуту; два сбоя подряд — переподбор.
 async fn watchdog(app: AppHandle, st: Arc<App>) {
-    const HEALTHY_EVERY: Duration = Duration::from_secs(180);
+    const HEALTHY_EVERY: Duration = Duration::from_secs(300);
     let mut fails = 0;
     const REPICK_BACKOFF: Duration = Duration::from_secs(30 * 60);
     let mut last_ok: Option<std::time::Instant> = None;
     let mut last_repick: Option<std::time::Instant> = None;
+    // Мешает другой обходчик — искать его (tasklist, sc) не каждую минуту, а раз в 5 минут.
+    let mut conflict_wait = 0u32;
     loop {
         tokio::time::sleep(Duration::from_secs(60)).await;
         // Тема Windows («как в Windows») могла смениться — трей сверится и перекрасится, если нужно.
@@ -884,8 +900,16 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
         // но не поверх другой программы обхода: два WinDivert-обходчика сразу ломают сеть.
         if !st.running() {
             let Some(id) = selected.filter(|id| st.known(id)) else { continue };
+            if conflict_wait > 0 {
+                conflict_wait -= 1;
+                continue;
+            }
             let busy = tokio::task::spawn_blocking(|| !system::conflicts(None).is_empty()).await.unwrap_or(true);
-            if busy || st.picking.lock().unwrap().is_some() || st.running() {
+            if busy {
+                conflict_wait = 4;
+                continue;
+            }
+            if st.picking.lock().unwrap().is_some() || st.running() {
                 continue;
             }
             st.log("winws2 не работает — перезапуск");
@@ -1077,6 +1101,11 @@ fn trim_later(secs: u64) {
 
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
+    // Помощник обновления (копия exe в папке update): без окна и Tauri, см. update::apply.
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        update::apply(&args[2..]);
+        return;
+    }
     // Диагностика без окна (нужны права администратора):
     //   --diag <файл> [часть имени] — каждая стратегия проверками приложения и curl;
     //   --diag-pick <файл> — настоящий автоподбор с настройками рядом с файлом, журнал — в файл.
@@ -1131,7 +1160,28 @@ pub fn run() {
             st.log(format!("Tube DPI {} · движок {} · права администратора: {}", app.package_info().version, engine_dir.display(), ELEVATED.load(Ordering::Relaxed)));
             st.log(format!("WebView2: {}", system::webview_dir(ELEVATED.load(Ordering::Relaxed)).display()));
             app.manage(st.clone());
-            update::cleanup();
+            if let Some(u) = update::last_update(&app.package_info().version.to_string()) {
+                for line in u.log.lines() {
+                    st.log(format!("помощник обновления: {line}"));
+                }
+                if u.failed {
+                    // Не встала — автообновление больше не пробует эту версию (иначе — по кругу при каждом запуске).
+                    st.settings.lock().unwrap().skip_auto_update = Some(u.version.clone());
+                    st.notice(format!("Обновление до {} не установилось — скачайте установщик со страницы релиза", u.version));
+                } else {
+                    st.settings.lock().unwrap().skip_auto_update = None;
+                    st.log(format!("обновлено до {}", u.version));
+                }
+                st.save();
+            }
+            // Через минуту — уборка папки update (помощник, запустивший эту версию, к тому времени закрыт).
+            let st3 = st.clone();
+            tauri::async_runtime::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(60)).await;
+                if st3.updating.lock().unwrap().is_none() {
+                    let _ = tokio::task::spawn_blocking(update::cleanup).await;
+                }
+            });
 
             tray::build(&handle, &st)?;
             let h = handle.clone();
@@ -1142,12 +1192,33 @@ pub fn run() {
             let h2 = handle.clone();
             tauri::async_runtime::spawn(async move {
                 let elevated = ELEVATED.load(Ordering::Relaxed);
+                let task = tokio::task::spawn_blocking(system::autostart_enabled).await.unwrap_or(false);
+                let wanted = st2.settings.lock().unwrap().autostart;
+                if task && !wanted {
+                    // Задача была создана до 1.0.2 (выбор тогда не запоминался).
+                    st2.settings.lock().unwrap().autostart = true;
+                    st2.save();
+                } else if !task && wanted && ELEVATED.load(Ordering::Relaxed) && INSTALLED.load(Ordering::Relaxed) && system::in_program_files() {
+                    // Переустановка с удалением старой версии убрала задачу — вернуть.
+                    if let Ok(exe) = std::env::current_exe() {
+                        let ok = tokio::task::spawn_blocking(move || system::set_autostart(true, &exe).is_ok()).await.unwrap_or(false);
+                        st2.log(format!("автозапуск восстановлен: {ok}"));
+                    }
+                }
                 AUTOSTART.store(tokio::task::spawn_blocking(system::autostart_enabled).await.unwrap_or(false), Ordering::Relaxed);
                 if !elevated {
                     st2.notice("Нужны права администратора — перезапустите Tube DPI от имени администратора");
                     return;
                 }
                 let _ = tokio::task::spawn_blocking(system::enable_tcp_timestamps).await;
+                // Обновление перезаписывает ipset-all.txt — вернуть выбранный режим.
+                let wanted_ipset = st2.settings.lock().unwrap().ipset;
+                if let Some(mode) = wanted_ipset {
+                    if strategies::ipset_mode(&st2.paths) != mode && strategies::set_ipset_mode(&st2.paths, mode).is_ok() {
+                        *st2.ipset.lock().unwrap() = strategies::ipset_mode(&st2.paths);
+                        st2.log("режим IP-списка восстановлен после обновления");
+                    }
+                }
                 let (enabled, strategy, tg) = {
                     let s = st2.settings.lock().unwrap();
                     (s.enabled, s.strategy.clone(), s.tg_enabled)

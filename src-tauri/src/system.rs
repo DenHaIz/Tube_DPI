@@ -8,14 +8,36 @@ use serde::Serialize;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Полный путь к системной программе (System32): Command без пути сначала ищет exe в папке программы
+/// и в PATH пользователя — подложенный там sc.exe запустился бы с правами администратора.
+pub fn sys_exe(name: &str) -> std::path::PathBuf {
+    let dir = system_dir();
+    match name {
+        "powershell" => dir.join(r"WindowsPowerShell\v1.0\powershell.exe"),
+        "explorer.exe" => dir.parent().map(|w| w.join("explorer.exe")).unwrap_or_else(|| dir.join("explorer.exe")),
+        n if n.contains('.') => dir.join(n),
+        n => dir.join(format!("{n}.exe")),
+    }
+}
+
+fn system_dir() -> std::path::PathBuf {
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+    let mut buf = [0u16; 260];
+    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
+    if n == 0 || n >= buf.len() {
+        return std::path::PathBuf::from(r"C:\Windows\System32");
+    }
+    std::path::PathBuf::from(String::from_utf16_lossy(&buf[..n]))
+}
+
 fn run(cmd: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(cmd).args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
+    let out = Command::new(sys_exe(cmd)).args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
     // Вывод консольных утилит — в OEM-кодировке; нужны только латинские имена, поэтому lossy.
     Some(String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr))
 }
 
 fn ok(cmd: &str, args: &[&str]) -> bool {
-    Command::new(cmd)
+    Command::new(sys_exe(cmd))
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -121,23 +143,36 @@ pub fn set_autostart(on: bool, exe: &Path) -> anyhow::Result<()> {
 /// оболочке пользователя, и браузер или Telegram запускаются с обычными правами, а не администратора,
 /// как Tube DPI. Не вышло — запасной путь через rundll32.
 pub fn open(target: &str) {
-    if Command::new("explorer.exe").arg(target).spawn().is_err() {
-        let _ = Command::new("rundll32").args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
+    if Command::new(sys_exe("explorer.exe")).arg(target).spawn().is_err() {
+        let _ = Command::new(sys_exe("rundll32")).args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
     }
 }
 
 /// Программа лежит в Program Files (писать туда могут только администраторы).
 pub fn in_program_files() -> bool {
+    use windows_sys::Win32::System::Com::CoTaskMemFree;
+    use windows_sys::Win32::UI::Shell::{FOLDERID_ProgramFiles, SHGetKnownFolderPath};
     let Ok(exe) = std::env::current_exe() else { return false };
     let exe = exe.to_string_lossy().to_lowercase();
-    ["ProgramFiles", "ProgramW6432", "ProgramFiles(x86)"]
-        .iter()
-        .filter_map(|v| std::env::var(v).ok())
-        .any(|dir| !dir.is_empty() && exe.starts_with(&(dir.to_lowercase().trim_end_matches('\\').to_string() + "\\")))
+    let exe = exe.strip_prefix(r"\\?\").unwrap_or(&exe).to_string();
+    let dir = unsafe {
+        let mut p: *mut u16 = std::ptr::null_mut();
+        if SHGetKnownFolderPath(&FOLDERID_ProgramFiles, 0, std::ptr::null_mut(), &mut p) != 0 || p.is_null() {
+            return false;
+        }
+        let mut n = 0;
+        while *p.add(n) != 0 {
+            n += 1;
+        }
+        let s = String::from_utf16_lossy(std::slice::from_raw_parts(p, n));
+        CoTaskMemFree(p as *const _);
+        s
+    };
+    !dir.is_empty() && exe.starts_with(&(dir.to_lowercase().trim_end_matches('\\').to_string() + "\\"))
 }
 
 pub fn open_in_notepad(path: &Path) {
-    let _ = Command::new("notepad.exe").arg(path).spawn();
+    let _ = Command::new(sys_exe("notepad.exe")).arg(path).spawn();
 }
 
 /// Папка данных WebView2 (окна приложения). По умолчанию Tauri кладёт её в
@@ -150,9 +185,8 @@ pub fn webview_dir(elevated: bool) -> std::path::PathBuf {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if elevated {
-        if let Ok(p) = std::env::var("ProgramData") {
-            candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2").join(&user));
-        }
+        // Не ProgramData: там папку может заранее создать другой пользователь (и подложить ссылку),
+        // а приложение с правами администратора писало бы и удаляло файлы по ней.
         if let Ok(p) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2-admin"));
         }
@@ -331,4 +365,97 @@ pub fn small_icon_size() -> u32 {
 pub fn trim_memory() {
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, SetProcessWorkingSetSize};
     unsafe { SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX) };
+}
+
+// ---------- Помощник обновления ----------
+
+/// Ждёт завершения процесса; true — завершился (или его уже нет).
+pub fn wait_process(pid: u32, ms: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+    unsafe {
+        let h = OpenProcess(PROCESS_SYNCHRONIZE, 0, pid);
+        if h.is_null() {
+            return true;
+        }
+        let r = WaitForSingleObject(h, ms);
+        CloseHandle(h);
+        r == WAIT_OBJECT_0
+    }
+}
+
+pub fn kill_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+        if !h.is_null() {
+            TerminateProcess(h, 1);
+            CloseHandle(h);
+        }
+    }
+}
+
+/// Полный путь exe процесса.
+fn process_path(pid: u32) -> Option<String> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION};
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return None;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0;
+        CloseHandle(h);
+        ok.then(|| String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Завершает процессы, запущенные из папки программы (TubeDPI.exe, engine\bin\winws2.exe), кроме папки
+/// `except` (там сам помощник). Чужие winws2 из других папок не трогаются. Возвращает, сколько завершено.
+pub fn kill_in_dir(dir: &Path, except: &Path) -> usize {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let norm = |p: &Path| p.to_string_lossy().to_lowercase().trim_start_matches(r"\\?\").to_string().trim_end_matches('\\').to_string() + "\\";
+    let (dir, except) = (norm(dir), norm(except));
+    if dir.len() < 4 {
+        return 0;
+    }
+    let me = std::process::id();
+    let mut pids = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return 0;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            pids.push(e.th32ProcessID);
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    let mut n = 0;
+    for pid in pids.into_iter().filter(|p| *p != me && *p > 4) {
+        let Some(path) = process_path(pid) else { continue };
+        let path = path.to_lowercase();
+        let path = path.trim_start_matches(r"\\?\");
+        if path.starts_with(&dir) && !path.starts_with(&except) {
+            kill_process(pid);
+            wait_process(pid, 3_000);
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Выгрузить драйвер WinDivert, чтобы установщик мог заменить WinDivert64.sys (занят, пока драйвер загружен).
+pub fn stop_windivert() {
+    ok("sc", &["stop", "WinDivert"]);
 }

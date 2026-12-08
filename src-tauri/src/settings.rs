@@ -30,6 +30,12 @@ pub struct Settings {
     pub video_host: Option<String>,
     /// Тема окна: system (как в Windows), light, dark или oled.
     pub theme: String,
+    /// Запуск вместе с Windows включён: задача планировщика восстанавливается, если её удалило переустановка.
+    pub autostart: bool,
+    /// Выбранный режим IP-списка: обновление перезаписывает ipset-all.txt, режим возвращается при запуске.
+    pub ipset: Option<crate::strategies::IpsetMode>,
+    /// Версия, которая не встала: автообновление её больше не ставит (вручную — можно).
+    pub skip_auto_update: Option<String>,
 }
 
 impl Default for Settings {
@@ -48,6 +54,9 @@ impl Default for Settings {
             failed_at: HashMap::new(),
             video_host: None,
             theme: "system".into(),
+            autostart: false,
+            ipset: None,
+            skip_auto_update: None,
         }
     }
 }

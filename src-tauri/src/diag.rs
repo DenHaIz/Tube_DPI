@@ -20,7 +20,7 @@ const CURL_URLS: [&str; 4] = [
 
 fn curl(url: &str) -> String {
     use std::os::windows::process::CommandExt;
-    std::process::Command::new("curl.exe")
+    std::process::Command::new(crate::system::sys_exe("curl.exe"))
         .args(["-sS", "-o", "NUL", "-m", "6", "-w", "%{http_code}/%{size_download}B/%{time_total}s", url])
         .creation_flags(0x0800_0000)
         .output()
