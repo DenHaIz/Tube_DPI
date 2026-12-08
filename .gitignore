@@ -1,0 +1,5 @@
+# Движок скачивается scripts/fetch-engine.ps1 (релиз Flowseal с проверкой SHA-256)
+/engine/
+/src-tauri/target/
+/src-tauri/gen/
+/dist/
