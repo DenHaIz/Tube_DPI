@@ -185,17 +185,23 @@ pub fn webview_dir(elevated: bool) -> std::path::PathBuf {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if elevated {
-        // Установленная версия — в папке программы (Program Files): туда пишет только администратор,
-        // и она не зависит от профиля учётки, введённой в окне UAC (на ПК в домене у неё может не быть
-        // рабочего профиля, и WebView2 не стартовал). Не ProgramData: там папку может заранее создать
-        // другой пользователь (и подложить ссылку), а приложение с правами администратора писало бы по ней.
-        if in_program_files() {
-            if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("WebView2"))) {
-                candidates.push(dir);
+        // 1. %LOCALAPPDATA% учётки, под которой запущено приложение, — если её профиль настоящий (существует и это
+        //    не профиль системы). Не Program Files: часть процессов WebView2 работает с урезанными правами и писать
+        //    туда не может (1.0.3: «can't read and write to its data directory»). Не общая ProgramData: там папку
+        //    может заранее создать другой пользователь и подложить ссылку.
+        // 2. %LOCALAPPDATA% пользователя за компьютером (владельца explorer): на ПК в домене права вводят другой
+        //    учёткой администратора, у которой на этом ПК может не быть рабочего профиля.
+        if let Ok(p) = std::env::var("LOCALAPPDATA") {
+            let p = PathBuf::from(p);
+            if p.is_dir() && !p.to_string_lossy().to_lowercase().contains(r"\config\systemprofile") {
+                candidates.push(p.join("Tube DPI").join("WebView2-admin"));
             }
         }
-        if let Ok(p) = std::env::var("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2-admin"));
+        if let Some(home) = desktop_user_profile() {
+            let local = home.join("AppData").join("Local");
+            if local.is_dir() {
+                candidates.push(local.join("Tube DPI").join("WebView2-admin"));
+            }
         }
     } else if let Ok(p) = std::env::var("LOCALAPPDATA") {
         candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2"));
@@ -233,6 +239,40 @@ pub fn system_dark() -> bool {
 
 const HKEY_USERS_ROOT: isize = 0x8000_0003u32 as i32 as isize;
 const HKEY_CURRENT_USER_ROOT: isize = 0x8000_0001u32 as i32 as isize;
+
+/// Папка профиля пользователя за компьютером (по SID владельца explorer, из ProfileList).
+fn desktop_user_profile() -> Option<std::path::PathBuf> {
+    let sid = desktop_user_sid()?;
+    let key = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+    reg_string(HKEY_LOCAL_MACHINE_ROOT, &key, "ProfileImagePath").map(std::path::PathBuf::from).filter(|p| p.is_dir())
+}
+
+const HKEY_LOCAL_MACHINE_ROOT: isize = 0x8000_0002u32 as i32 as isize;
+
+fn reg_string(root: isize, key: &str, value: &str) -> Option<String> {
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (k, v) = (wide(key), wide(value));
+    let mut buf = vec![0u16; 1024];
+    let mut size = (buf.len() * 2) as u32;
+    let r = unsafe {
+        RegGetValueW(root as HKEY, k.as_ptr(), v.as_ptr(), RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, std::ptr::null_mut(), buf.as_mut_ptr() as *mut _, &mut size)
+    };
+    if r != 0 {
+        return None;
+    }
+    let n = (size as usize / 2).saturating_sub(1).min(buf.len());
+    Some(String::from_utf16_lossy(&buf[..n]).trim_end_matches('\0').to_string())
+}
+
+/// Папка WebView2 в Program Files, оставшаяся от 1.0.3 (там WebView2 не работает), — удалить.
+pub fn remove_old_webview_dir() {
+    if in_program_files() {
+        if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("WebView2"))) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
 
 fn reg_dword(root: isize, key: &str, value: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_DWORD};
@@ -332,31 +372,6 @@ pub fn relaunch_elevated() -> bool {
         ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), SW_SHOWNORMAL)
     };
     r as isize > 32
-}
-
-/// Тема всплывающих меню процесса (меню трея): тёмная или светлая — как тема приложения,
-/// а не как в Windows. Недокументированные функции uxtheme.dll (порядковые 135 и 136), которыми
-/// пользуются и сам проводник, и tao; на старых сборках Windows 10 их нет — тогда меню остаётся как есть.
-pub fn set_menu_theme(dark: bool) {
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
-    type SetPreferredAppMode = unsafe extern "system" fn(i32) -> i32;
-    type FlushMenuThemes = unsafe extern "system" fn();
-    let name: Vec<u16> = "uxtheme.dll".encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let lib = LoadLibraryW(name.as_ptr());
-        if lib.is_null() {
-            return;
-        }
-        // 2 — всегда тёмная, 3 — всегда светлая.
-        if let Some(f) = GetProcAddress(lib, 135usize as *const u8) {
-            let set: SetPreferredAppMode = std::mem::transmute(f);
-            set(if dark { 2 } else { 3 });
-        }
-        if let Some(f) = GetProcAddress(lib, 136usize as *const u8) {
-            let flush: FlushMenuThemes = std::mem::transmute(f);
-            flush();
-        }
-    }
 }
 
 /// Размер значка в трее с учётом масштаба экрана (16 px при 100 %, 24 px при 150 %).

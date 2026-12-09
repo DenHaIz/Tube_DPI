@@ -320,6 +320,20 @@ body.idle *, body.idle *::after { animation-play-state: paused !important; }
 .banner.warning { background: var(--warning-soft); color: var(--warning-text); }
 .banner.danger { background: var(--danger-soft); color: var(--danger-text); }
 .banner-text { flex: 1; }
+
+/* Сообщения поверх окна: не сдвигают раскладку, исчезают сами (app.js, showNotice). */
+.notices {
+  position: fixed; top: 0.9rem; left: 50%; transform: translateX(-50%); z-index: 60;
+  width: min(92vw, 30rem); display: flex; flex-direction: column; gap: 0.5rem; pointer-events: none;
+}
+.notice-toast {
+  pointer-events: auto; cursor: default; padding: 0.8rem 1.1rem; border-radius: 0.9rem; font-weight: 600; text-align: center;
+  background: var(--surface); color: var(--success-text); border: 1px solid var(--border-strong); box-shadow: var(--shadow), 0 10px 30px rgba(0, 0, 0, 0.18);
+  animation: notice-in var(--slow) both; transition: opacity 0.25s ease, transform 0.25s ease;
+}
+.notice-toast.warning { color: var(--warning-text); }
+.notice-toast.out { opacity: 0; transform: translateY(-10px) scale(0.98); }
+@keyframes notice-in { from { opacity: 0; transform: translateY(-14px) scale(0.97); } }
 .banner .btn { height: 2.25rem; color: var(--text); background: var(--surface); }
 
 /* ---------- Панели (стратегии, настройки): в колонке — карточка, иначе — в листе ---------- */

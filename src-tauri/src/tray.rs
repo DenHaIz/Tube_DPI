@@ -1,22 +1,25 @@
-//! Трей: значок и меню показывают, работает ли обход и с какой стратегией, и дают включить,
+//! Трей: значок и своё меню (ui/tray.html) показывают, работает ли обход и с какой стратегией, и дают включить,
 //! сменить стратегию, проверить и подключить Telegram без окна.
 //!
-//! Меню обновляется только из главного потока и только когда что-то изменилось: фоновые задачи
+//! Значок обновляется только из главного потока и только когда что-то изменилось: фоновые задачи
 //! зовут `refresh`, который ставит одно обновление в очередь главного потока (без ожидания —
-//! так фоновый поток никогда не ждёт главный и не может с ним заблокироваться).
+//! так фоновый поток никогда не ждёт главный и не может с ним заблокироваться). Меню само берёт
+//! состояние (`tray_view`) раз в секунду, пока открыто.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tauri::image::Image;
-use tauri::menu::{CheckMenuItem, IconMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, Wry};
+use tauri::{AppHandle, Manager};
 
 use crate::checks::CheckResult;
 use crate::{App, ELEVATED};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Kind {
     Ok,
     Warn,
@@ -41,7 +44,7 @@ pub fn judge(res: &[CheckResult]) -> (Kind, String) {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 struct View {
     look: &'static str,
     kind: Kind,
@@ -56,19 +59,11 @@ struct View {
     checking: bool,
     tg: bool,
     tg_running: bool,
-    update: (String, bool),
+    update: String,
+    update_enabled: bool,
 }
 
 pub struct Tray {
-    status: IconMenuItem<Wry>,
-    bypass: CheckMenuItem<Wry>,
-    strategy: Submenu<Wry>,
-    pick: MenuItem<Wry>,
-    items: Vec<(String, CheckMenuItem<Wry>)>,
-    check: MenuItem<Wry>,
-    tg: CheckMenuItem<Wry>,
-    tg_connect: IconMenuItem<Wry>,
-    update: IconMenuItem<Wry>,
     /// Значок приложения размера трея: из него делаются серый и с точкой-бейджем.
     base: Option<Image<'static>>,
     last: Mutex<Option<View>>,
@@ -137,8 +132,8 @@ fn view(app: &AppHandle, st: &App) -> View {
     };
     let shown = current.clone().or_else(|| selected.clone());
     let strategy = match &shown {
-        Some(id) => format!("Стратегия: {}", crate::title(id)),
-        None => "Стратегия: не выбрана".to_string(),
+        Some(id) => crate::title(id),
+        None => "не выбрана".to_string(),
     };
     let tg_running = st.tg.lock().unwrap().is_some();
     let mut tooltip = format!("Tube DPI — {}", status.to_lowercase_first());
@@ -152,7 +147,7 @@ fn view(app: &AppHandle, st: &App) -> View {
     }
     let updating = st.updating.lock().unwrap().clone();
     let available = st.update.lock().unwrap().as_ref().map(|u| u.version.clone());
-    let update = match (updating, available) {
+    let (update, update_enabled) = match (updating, available) {
         (Some(t), _) => (t, false),
         (None, Some(v)) if crate::INSTALLED.load(Ordering::Relaxed) => (format!("Обновить до {v}"), true),
         (None, Some(v)) => (format!("Скачать версию {v}"), true),
@@ -173,6 +168,7 @@ fn view(app: &AppHandle, st: &App) -> View {
         tg,
         tg_running,
         update,
+        update_enabled,
     }
 }
 
@@ -210,9 +206,6 @@ fn color(look: &str, kind: Kind) -> u32 {
     }
 }
 
-const SKY_LIGHT: u32 = 0x4f97d8;
-const SKY_DARK: u32 = 0x78b4ec;
-
 /// Доля пикселя внутри круга (сглаживание 4×4 подвыборками, без «лесенки»).
 fn coverage(x: u32, y: u32, cx: f32, cy: f32, r: f32) -> f32 {
     let mut n = 0;
@@ -226,23 +219,6 @@ fn coverage(x: u32, y: u32, cx: f32, cy: f32, r: f32) -> f32 {
         }
     }
     n as f32 / 16.0
-}
-
-/// Цветная точка для пункта меню (muda рисует значки пунктов 16×16).
-fn dot(rgb: u32) -> Image<'static> {
-    const S: u32 = 16;
-    let mut px = vec![0u8; (S * S * 4) as usize];
-    for y in 0..S {
-        for x in 0..S {
-            let a = coverage(x, y, 8.0, 8.0, 5.0);
-            let i = ((y * S + x) * 4) as usize;
-            px[i] = (rgb >> 16) as u8;
-            px[i + 1] = (rgb >> 8) as u8;
-            px[i + 2] = rgb as u8;
-            px[i + 3] = (a * 255.0).round() as u8;
-        }
-    }
-    Image::new_owned(px, S, S)
 }
 
 /// Значок в трее: обычный, серый (обход выключен) или с цветной точкой (проблема, подбор).
@@ -285,102 +261,197 @@ fn tray_icon(base: &Image<'static>, look: &str, kind: Kind) -> Image<'static> {
     Image::new_owned(px, w, h)
 }
 
-// ---------- Меню ----------
+// ---------- Значок и меню ----------
+//
+// Меню — своё окно (ui/tray.html) в стиле приложения, а не системное меню Windows: пункты крупнее и по порядку
+// полезности. Открывается щелчком по значку (левым или правым), двойной щелчок — окно приложения. Закрывается,
+// когда теряет фокус; через минуту после закрытия выгружается (WebView2 не держится в памяти).
 
-pub fn build(app: &AppHandle, st: &Arc<App>) -> tauri::Result<()> {
-    let status = IconMenuItem::with_id(app, "status", "Tube DPI", true, None, None::<&str>)?;
-    let bypass = CheckMenuItem::with_id(app, "bypass", "YouTube и Discord", true, false, None::<&str>)?;
-    let pick = MenuItem::with_id(app, "pick", "Подобрать автоматически", true, None::<&str>)?;
-    let mut items = Vec::new();
-    for s in &st.strategies {
-        let item = CheckMenuItem::with_id(app, format!("s:{}", s.id), &s.title, true, false, None::<&str>)?;
-        items.push((s.id.clone(), item));
-    }
-    let strategy = Submenu::with_id(app, "strategy", "Стратегия", true)?;
-    strategy.append(&pick)?;
-    strategy.append(&PredefinedMenuItem::separator(app)?)?;
-    for (_, item) in &items {
-        strategy.append(item)?;
-    }
-    let check = MenuItem::with_id(app, "check", "Проверить сейчас", true, None::<&str>)?;
-    let tg = CheckMenuItem::with_id(app, "tg", "Прокси для Telegram", true, false, None::<&str>)?;
-    let tg_connect = IconMenuItem::with_id(app, "tg_connect", "Подключить Telegram", false, None, None::<&str>)?;
-    let logo = Image::from_app_icon_resource(16).ok();
-    let show = IconMenuItem::with_id(app, "show", "Открыть Tube DPI", true, logo, None::<&str>)?;
-    let update = IconMenuItem::with_id(app, "update", "Версия", false, None, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "Выход", true, None::<&str>)?;
-    let sep = || PredefinedMenuItem::separator(app);
-    let menu = Menu::with_items(
-        app,
-        &[&status, &sep()?, &bypass, &strategy, &check, &sep()?, &tg, &tg_connect, &sep()?, &show, &update, &quit],
-    )?;
-
+pub fn build(app: &AppHandle, _st: &Arc<App>) -> tauri::Result<()> {
     let base = Image::from_app_icon_resource(crate::system::small_icon_size())
         .ok()
         .or_else(|| app.default_window_icon().cloned().map(|i| i.to_owned()));
-    let mut builder = TrayIconBuilder::with_id("main").tooltip("Tube DPI").menu(&menu).show_menu_on_left_click(false);
+    let mut builder = TrayIconBuilder::with_id("main").tooltip("Tube DPI");
     if let Some(icon) = base.clone() {
         builder = builder.icon(icon);
     }
     builder
-        .on_menu_event(|app, e| on_menu(app, e.id.as_ref()))
-        .on_tray_icon_event(|tray, e| {
-            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = e {
+        .on_tray_icon_event(|tray, e| match e {
+            TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state: MouseButtonState::Up, rect, .. } => {
+                toggle_popup(tray.app_handle(), rect)
+            }
+            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+                hide_popup(tray.app_handle());
                 crate::show_window(tray.app_handle());
             }
+            _ => {}
         })
         .build(app)?;
-    app.manage(Tray { status, bypass, strategy, pick, items, check, tg, tg_connect, update, base, last: Mutex::new(None) });
+    app.manage(Tray { base, last: Mutex::new(None) });
     apply(app, true);
     Ok(())
 }
 
-fn on_menu(app: &AppHandle, id: &str) {
-    let st = app.state::<Arc<App>>().inner().clone();
-    match id {
-        "status" | "show" => crate::show_window(app),
-        "bypass" => {
-            let on = !st.settings.lock().unwrap().enabled;
-            if let Err(e) = crate::set_bypass(app, &st, on) {
-                st.notice(format!("Не удалось запустить: {e}"));
-            }
+/// Где значок в трее (физические пиксели): меню встаёт рядом с ним.
+static ANCHOR: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
+/// Меню должно быть на экране (окно показывается после того, как страница сообщит свою высоту).
+static OPEN: AtomicBool = AtomicBool::new(false);
+static CREATING: AtomicBool = AtomicBool::new(false);
+static POPUP_GEN: AtomicU64 = AtomicU64::new(0);
+static HIDDEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
+const POPUP_WIDTH: f64 = 340.0;
+
+fn toggle_popup(app: &AppHandle, rect: tauri::Rect) {
+    let pos = rect.position.to_physical::<f64>(1.0);
+    let size = rect.size.to_physical::<f64>(1.0);
+    *ANCHOR.lock().unwrap() = Some((pos.x, pos.y, size.width, size.height));
+    if let Some(w) = app.get_webview_window("tray") {
+        if w.is_visible().unwrap_or(false) {
+            return hide_popup(app);
         }
-        "pick" => {
-            if st.picking.lock().unwrap().is_some() {
-                st.cancel.store(true, Ordering::Relaxed);
-            } else {
-                crate::spawn_pick(app.clone(), st.clone());
-            }
+        // Щелчок по значку при открытом меню: меню уже закрылось (потеряло фокус) — не открывать снова.
+        if HIDDEN_AT.lock().unwrap().is_some_and(|t| t.elapsed() < Duration::from_millis(400)) {
+            return;
         }
-        "check" => crate::spawn_check(st.clone(), 0),
-        "tg" => {
-            let on = !st.settings.lock().unwrap().tg_enabled;
-            crate::set_telegram(app, &st, on);
-        }
-        "tg_connect" => crate::open_telegram(&st),
-        "update" => {
-            let app = app.clone();
-            tauri::async_runtime::spawn(async move {
-                let st = app.state::<Arc<App>>().inner().clone();
-                if let Err(e) = crate::install_or_open_update(&app, &st).await {
-                    st.notice(format!("Обновление не установилось: {e}"));
-                }
-            });
-        }
-        "quit" => return crate::quit(app),
-        s => {
-            if let Some(sid) = s.strip_prefix("s:") {
-                if let Err(e) = crate::choose_strategy(&st, sid) {
-                    st.notice(format!("Не удалось запустить: {e}"));
-                }
-            }
-        }
+        OPEN.store(true, Ordering::Release);
+        POPUP_GEN.fetch_add(1, Ordering::AcqRel);
+        let _ = w.eval("window.trayShown && window.trayShown()");
+        place(&w, None);
+        let _ = w.show();
+        let _ = w.set_focus();
+        return;
     }
-    // Пункты-галочки переключаются сами при щелчке: вернуть им настоящее состояние.
-    apply(app, true);
+    if CREATING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    OPEN.store(true, Ordering::Release);
+    POPUP_GEN.fetch_add(1, Ordering::AcqRel);
+    // WebView2 нельзя создавать из обработчика событий главного потока — из фоновой задачи.
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        if let Err(e) = create_popup(&app) {
+            app.state::<Arc<App>>().log(format!("меню трея не открылось: {e}"));
+        }
+        CREATING.store(false, Ordering::Release);
+    });
 }
 
-/// Привести меню и значок к текущему состоянию (только главный поток).
+fn create_popup(app: &AppHandle) -> tauri::Result<()> {
+    let st = app.state::<Arc<App>>();
+    let look = st.settings.lock().unwrap().look();
+    let bg = match look {
+        "oled" => tauri::window::Color(0, 0, 0, 0xff),
+        "dark" => tauri::window::Color(0x16, 0x14, 0x1d, 0xff),
+        _ => tauri::window::Color(0xf5, 0xf3, 0xfb, 0xff),
+    };
+    // Та же папка данных WebView2, что у окна: иначе два окна не уживутся в одном процессе WebView2.
+    tauri::WebviewWindowBuilder::new(app, "tray", tauri::WebviewUrl::App("tray.html".into()))
+        .title("Tube DPI")
+        .data_directory(crate::system::webview_dir(ELEVATED.load(Ordering::Relaxed)))
+        .inner_size(POPUP_WIDTH, 480.0)
+        .decorations(false)
+        .resizable(false)
+        .skip_taskbar(true)
+        .always_on_top(true)
+        .shadow(true)
+        .visible(false)
+        .theme(Some(if look == "light" { tauri::Theme::Light } else { tauri::Theme::Dark }))
+        .background_color(bg)
+        .initialization_script(format!("document.documentElement.dataset.theme = '{look}'"))
+        .build()?;
+    Ok(())
+}
+
+/// Размер по содержимому и место у значка: над панелью задач (или под ней, если панель сверху), в пределах экрана.
+fn place(w: &tauri::WebviewWindow, height: Option<f64>) {
+    let Some((ax, ay, aw, ah)) = *ANCHOR.lock().unwrap() else { return };
+    let monitor = w.app_handle().monitor_from_point(ax + aw / 2.0, ay + ah / 2.0).ok().flatten().or_else(|| w.primary_monitor().ok().flatten());
+    let Some(m) = monitor else { return };
+    let s = m.scale_factor();
+    let area = m.work_area();
+    let (wx, wy, ww, wh) = (area.position.x as f64, area.position.y as f64, area.size.width as f64, area.size.height as f64);
+    let logical_h = height.unwrap_or_else(|| w.inner_size().map(|p| p.height as f64 / s).unwrap_or(480.0));
+    let margin = 10.0 * s;
+    let pw = POPUP_WIDTH * s;
+    let ph = (logical_h * s).min(wh - 2.0 * margin);
+    let _ = w.set_size(tauri::PhysicalSize::new(pw.round() as u32, ph.round() as u32));
+    let x = (ax + aw / 2.0 - pw / 2.0).clamp(wx + margin, (wx + ww - pw - margin).max(wx + margin));
+    let below_middle = ay + ah / 2.0 > wy + wh / 2.0;
+    let y = if below_middle { (ay - ph - margin).min(wy + wh - ph - margin) } else { (ay + ah + margin).max(wy + margin) };
+    let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.max(wy).round() as i32));
+}
+
+pub fn hide_popup(app: &AppHandle) {
+    OPEN.store(false, Ordering::Release);
+    if let Some(w) = app.get_webview_window("tray") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+            *HIDDEN_AT.lock().unwrap() = Some(Instant::now());
+        }
+    }
+    // Через минуту закрытое меню выгружается: в трее не держится лишний WebView2.
+    let gen = POPUP_GEN.fetch_add(1, Ordering::AcqRel) + 1;
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        if POPUP_GEN.load(Ordering::Acquire) == gen && !OPEN.load(Ordering::Acquire) {
+            if let Some(w) = app.get_webview_window("tray") {
+                let _ = w.destroy();
+            }
+        }
+    });
+}
+
+#[derive(Serialize)]
+pub struct TrayStrategy {
+    id: String,
+    title: String,
+}
+
+#[derive(Serialize)]
+pub struct TrayViewDto {
+    #[serde(flatten)]
+    view: View,
+    strategies: Vec<TrayStrategy>,
+}
+
+#[tauri::command]
+pub fn tray_view(app: AppHandle) -> TrayViewDto {
+    let st = app.state::<Arc<App>>();
+    let view = view(&app, &st);
+    let strategies = st.strategies.iter().map(|s| TrayStrategy { id: s.id.clone(), title: s.title.clone() }).collect();
+    TrayViewDto { view, strategies }
+}
+
+#[tauri::command]
+pub fn tray_fit(window: tauri::WebviewWindow, height: f64) {
+    if window.label() != "tray" || !(100.0..4000.0).contains(&height) {
+        return;
+    }
+    place(&window, Some(height));
+    if OPEN.load(Ordering::Acquire) && !window.is_visible().unwrap_or(false) {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+}
+
+#[tauri::command]
+pub fn tray_hide(app: AppHandle) {
+    hide_popup(&app);
+}
+
+#[tauri::command]
+pub fn tray_open_main(app: AppHandle) {
+    hide_popup(&app);
+    crate::show_window(&app);
+}
+
+#[tauri::command]
+pub fn tray_quit(app: AppHandle) {
+    crate::quit(&app);
+}
+
+/// Привести значок и подсказку к текущему состоянию (только главный поток).
 fn apply(app: &AppHandle, force: bool) {
     let Some(tray) = app.try_state::<Tray>() else { return };
     let st = app.state::<Arc<App>>();
@@ -390,58 +461,15 @@ fn apply(app: &AppHandle, force: bool) {
     if old.as_ref() == Some(&v) {
         return;
     }
-    let differs = |f: &dyn Fn(&View) -> bool| old.as_ref().is_none_or(|o| f(o) != f(&v));
-    let look_changed = old.as_ref().is_none_or(|o| o.look != v.look);
-    if look_changed {
-        crate::system::set_menu_theme(v.look != "light");
-        let sky = if v.look == "light" { SKY_LIGHT } else { SKY_DARK };
-        let _ = tray.tg_connect.set_icon(Some(dot(sky)));
-        let _ = tray.update.set_icon(Some(dot(color(v.look, Kind::Busy))));
-        let _ = tray.strategy.set_icon(Some(dot(color(v.look, Kind::Busy))));
-    }
-    if look_changed || old.as_ref().is_none_or(|o| o.kind != v.kind) {
-        let _ = tray.status.set_icon(Some(dot(color(v.look, v.kind))));
+    if old.as_ref().is_none_or(|o| o.look != v.look || o.kind != v.kind) {
         if let (Some(base), Some(icon)) = (&tray.base, app.tray_by_id("main")) {
             let _ = icon.set_icon(Some(tray_icon(base, v.look, v.kind)));
         }
-    }
-    if old.as_ref().is_none_or(|o| o.status != v.status) {
-        let _ = tray.status.set_text(&v.status);
     }
     if old.as_ref().is_none_or(|o| o.tooltip != v.tooltip) {
         if let Some(icon) = app.tray_by_id("main") {
             let _ = icon.set_tooltip(Some(&v.tooltip));
         }
-    }
-    if differs(&|o| o.enabled) || differs(&|o| o.elevated) {
-        let _ = tray.bypass.set_checked(v.enabled);
-        let _ = tray.bypass.set_enabled(v.elevated);
-        let _ = tray.strategy.set_enabled(v.elevated);
-    }
-    if old.as_ref().is_none_or(|o| o.strategy != v.strategy) {
-        let _ = tray.strategy.set_text(&v.strategy);
-    }
-    if old.as_ref().is_none_or(|o| o.selected != v.selected) {
-        for (id, item) in &tray.items {
-            let _ = item.set_checked(v.selected.as_deref() == Some(id.as_str()));
-        }
-    }
-    if differs(&|o| o.picking) {
-        let _ = tray.pick.set_text(if v.picking { "Остановить подбор" } else { "Подобрать автоматически" });
-    }
-    if differs(&|o| o.checking) || differs(&|o| o.can_check) {
-        let _ = tray.check.set_text(if v.checking { "Проверяю…" } else { "Проверить сейчас" });
-        let _ = tray.check.set_enabled(v.can_check && !v.checking);
-    }
-    if differs(&|o| o.tg) {
-        let _ = tray.tg.set_checked(v.tg);
-    }
-    if differs(&|o| o.tg_running) {
-        let _ = tray.tg_connect.set_enabled(v.tg_running);
-    }
-    if old.as_ref().is_none_or(|o| o.update != v.update) {
-        let _ = tray.update.set_text(&v.update.0);
-        let _ = tray.update.set_enabled(v.update.1);
     }
     *last = Some(v);
 }

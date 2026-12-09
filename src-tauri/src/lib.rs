@@ -1180,6 +1180,9 @@ pub fn run() {
             engine::set_log_file(&config_dir.join("tube-dpi.log"));
             let st = App::new(&engine_dir, config_dir.join("settings.json"));
             st.log(format!("Tube DPI {} · движок {} · права администратора: {}", app.package_info().version, engine_dir.display(), ELEVATED.load(Ordering::Relaxed)));
+            if ELEVATED.load(Ordering::Relaxed) {
+                system::remove_old_webview_dir();
+            }
             st.log(format!("WebView2: {}", system::webview_dir(ELEVATED.load(Ordering::Relaxed)).display()));
             app.manage(st.clone());
             if let Some(u) = update::last_update(&app.package_info().version.to_string()) {
@@ -1286,7 +1289,15 @@ pub fn run() {
             }
             Ok(())
         })
-        .on_window_event(|window, event| match event {
+        .on_window_event(|window, event| {
+            // Меню трея закрывается, когда теряет фокус (щелчок мимо, Esc, другое окно).
+            if window.label() == "tray" {
+                if let WindowEvent::Focused(false) = event {
+                    tray::hide_popup(window.app_handle());
+                }
+                return;
+            }
+            match event {
             // Крестик закрывает окно в трей (оно выгружается), выход — из меню трея.
             WindowEvent::CloseRequested { .. } => {
                 if let (Ok(pos), Ok(size), Ok(false), Ok(false)) =
@@ -1297,6 +1308,7 @@ pub fn run() {
             }
             WindowEvent::Destroyed => trim_later(5),
             _ => {}
+            }
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
@@ -1317,7 +1329,12 @@ pub fn run() {
             get_conflicts,
             open_list,
             open_url,
-            dismiss_notice
+            dismiss_notice,
+            tray::tray_view,
+            tray::tray_fit,
+            tray::tray_hide,
+            tray::tray_open_main,
+            tray::tray_quit
         ])
         .build(tauri::generate_context!())
         .expect("tauri")

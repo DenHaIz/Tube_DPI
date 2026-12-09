@@ -137,7 +137,7 @@ function doLayout() {
 
 // Раскладку пересчитывает изменение окна и заметная смена содержимого (включение, проверки, Telegram).
 function relayoutIfNeeded(s) {
-  const key = [s.settings.enabled, !!s.picking, s.settings.tg_enabled, s.checks.length > 0, !!s.notice, conflicts.length].join('|')
+  const key = [s.settings.enabled, !!s.picking, s.settings.tg_enabled, s.checks.length > 0, conflicts.length].join('|')
   if (key !== layoutKey) {
     layoutKey = key
     layout()
@@ -209,7 +209,8 @@ function banner(text, kind, action) {
 let bannersKey = ''
 function renderBanners() {
   if (!state) return
-  const key = [state.engine_ok, conflicts.length, state.notice].join('|')
+  showNotice(state.notice)
+  const key = [state.engine_ok, conflicts.length].join('|')
   if (key === bannersKey) return
   bannersKey = key
   const items = []
@@ -226,11 +227,31 @@ function renderBanners() {
       })
     )
   }
-  if (state.notice) {
-    const bad = /не |Нет |Нужны|Ни одна|другая|другой/.test(state.notice)
-    items.push(banner(state.notice, bad ? 'warning' : '', { label: 'OK', run: () => call('dismiss_notice') }))
-  }
   $('banners').replaceChildren(...items)
+}
+
+// Сообщения («Работает: ALT5», «Ни одна стратегия не помогла») всплывают поверх окна сверху и сами
+// исчезают: 3 с, предупреждения — 6 с. Раньше это была плашка в окне, и она сдвигала интерфейс.
+let shownNotice = ''
+function showNotice(text) {
+  if (!text || text === shownNotice) return
+  shownNotice = text
+  const bad = /не |Нет |Нужны|Ни одна|другая|другой|Полностью рабочей нет/.test(text)
+  const el = document.createElement('div')
+  el.className = `notice-toast${bad ? ' warning' : ''}`
+  el.setAttribute('role', 'status')
+  el.textContent = text
+  el.onclick = () => hide()
+  $('notices').appendChild(el)
+  let gone = false
+  const hide = () => {
+    if (gone) return
+    gone = true
+    el.classList.add('out')
+    setTimeout(() => el.remove(), 300)
+    invoke('dismiss_notice').catch(() => {})
+  }
+  setTimeout(hide, bad ? 6000 : 3000)
 }
 
 function setSwitch(el, on) {
