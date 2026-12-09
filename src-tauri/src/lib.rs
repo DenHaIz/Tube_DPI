@@ -426,6 +426,7 @@ fn set_bypass(app: &AppHandle, st: &Arc<App>, on: bool) -> Result<(), String> {
             st.save();
             *st.notice.lock().unwrap() = None;
             spawn_check(st.clone(), 2500);
+            spawn_reset(st.clone());
         }
         None => {
             st.settings.lock().unwrap().enabled = true;
@@ -456,6 +457,7 @@ fn choose_strategy(st: &Arc<App>, id: &str) -> Result<(), String> {
     *st.notice.lock().unwrap() = None;
     st.changed();
     spawn_check(st.clone(), 2500);
+    spawn_reset(st.clone());
     Ok(())
 }
 
@@ -492,6 +494,22 @@ async fn check_now(st: &Arc<App>) {
     let res = checks::run(host.as_deref()).await;
     st.checking.store(false, Ordering::Relaxed);
     st.record(generation, res);
+}
+
+/// Через 2 с после включения стратегии — оборвать зависшие соединения Discord и браузеров к YouTube и Discord:
+/// открытые без обхода или через неподходящую стратегию, они висят минуту-две, хотя обход уже работает.
+fn spawn_reset(st: Arc<App>) {
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        if !st.running() {
+            return;
+        }
+        let host = st.settings.lock().unwrap().video_host.clone();
+        let n = tokio::task::spawn_blocking(move || system::reset_connections(host.as_deref())).await.unwrap_or(0);
+        if n > 0 {
+            st.log(format!("сброшено зависших соединений: {n}"));
+        }
+    });
 }
 
 /// Проверка в фоне через delay_ms (после запуска стратегии — дать ей подняться).
@@ -683,6 +701,9 @@ fn spawn_pick(app: AppHandle, st: Arc<App>) {
         st.changed();
         if st.repick.swap(false, Ordering::Relaxed) && st.settings.lock().unwrap().enabled {
             return spawn_pick(app, st);
+        }
+        if st.running() {
+            spawn_reset(st.clone());
         }
         // Включена «лучшая из неполных» или стратегия после отмены — проверить её для трея.
         let generation = st.generation();
@@ -916,6 +937,7 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
             if st.start(&id).is_ok() {
                 st.changed();
                 spawn_check(st.clone(), 2500);
+                spawn_reset(st.clone());
             }
             last_ok = None;
             continue;
@@ -1233,7 +1255,10 @@ pub fn run() {
                     } else {
                         match strategy {
                             Some(id) if st2.known(&id) => match st2.start(&id) {
-                                Ok(()) => spawn_check(st2.clone(), 3000),
+                                Ok(()) => {
+                                    spawn_check(st2.clone(), 3000);
+                                    spawn_reset(st2.clone());
+                                }
                                 Err(e) => st2.notice(format!("Не удалось запустить: {e}")),
                             },
                             _ => spawn_pick(h2.clone(), st2.clone()),

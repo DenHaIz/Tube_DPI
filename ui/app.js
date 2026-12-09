@@ -289,9 +289,8 @@ function renderChecks(s, on, picking) {
           name.append(c.title)
           const info = document.createElement('div')
           info.className = 'check-info'
-          // Discord — пинг шлюза (как в самом Discord), остальное — время загрузки.
-          info.textContent = r ? (r.ok ? (r.id === 'discord' ? `пинг ${r.ms} мс` : `${r.ms} мс`) : r.error || 'ошибка') : '—'
-          if (r && r.ok) info.title = r.id === 'discord' ? 'Пинг до шлюза Discord: подключение для входа и связи' : 'Время загрузки страницы через обход'
+          info.textContent = r ? (r.ok ? `${r.ms} мс` : r.error || 'ошибка') : '—'
+          if (r && r.ok) info.title = 'Время ответа через обход'
           if (r && !r.ok) info.title = r.error || ''
           el.append(name, info)
           return el

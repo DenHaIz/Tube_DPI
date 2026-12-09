@@ -119,14 +119,15 @@ const DISCORD_GATEWAY: &str = "wss://gateway.discord.gg/?v=10&encoding=json";
 
 /// Discord: сайт мало что говорит — приложение входит и держит связь через шлюз gateway.discord.gg
 /// (WebSocket). Проверка открывает шлюз как клиент Discord, ждёт приветствие (op 10), шлёт пульс (op 1)
-/// и меряет время до подтверждения (op 11) — это и есть пинг, который показывает сам Discord.
-/// Вместе с ней — API discord.com (без него не грузятся серверы и сообщения).
+/// и ждёт подтверждения (op 11). Вместе с ней — API discord.com (без него не грузятся серверы и сообщения).
+/// Время в карточке — ответ API discord.com, как у остальных карточек: пульс шлюза (он в США, ~150 мс из России)
+/// с пингом в самом Discord (до ближайшего голосового сервера) не сравнить.
 async fn discord(c: &reqwest::Client) -> CheckResult {
     let mut res = CheckResult { id: "discord", title: "Discord", ok: false, ms: 0, bytes: 0, error: None };
     let api = Probe { id: "discord", title: "Discord", url: "https://discord.com/api/v10/gateway".into(), min_bytes: 16 };
     let (gw, api) = futures_util::future::join(tokio::time::timeout(TIMEOUT, gateway_ping()), probe(c, &api)).await;
     match gw {
-        Ok(Ok(ms)) => res.ms = ms,
+        Ok(Ok(_)) => {}
         Ok(Err(e)) => {
             res.error = Some(format!("вход в Discord: {}", short_ws_error(&e)));
             return res;
@@ -141,6 +142,7 @@ async fn discord(c: &reqwest::Client) -> CheckResult {
         return res;
     }
     res.bytes = api.bytes;
+    res.ms = api.ms;
     res.ok = true;
     res
 }

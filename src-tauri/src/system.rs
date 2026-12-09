@@ -185,8 +185,15 @@ pub fn webview_dir(elevated: bool) -> std::path::PathBuf {
     let user = std::env::var("USERNAME").unwrap_or_else(|_| "user".into());
     let mut candidates: Vec<PathBuf> = Vec::new();
     if elevated {
-        // Не ProgramData: там папку может заранее создать другой пользователь (и подложить ссылку),
-        // а приложение с правами администратора писало бы и удаляло файлы по ней.
+        // Установленная версия — в папке программы (Program Files): туда пишет только администратор,
+        // и она не зависит от профиля учётки, введённой в окне UAC (на ПК в домене у неё может не быть
+        // рабочего профиля, и WebView2 не стартовал). Не ProgramData: там папку может заранее создать
+        // другой пользователь (и подложить ссылку), а приложение с правами администратора писало бы по ней.
+        if in_program_files() {
+            if let Some(dir) = std::env::current_exe().ok().and_then(|e| e.parent().map(|p| p.join("WebView2"))) {
+                candidates.push(dir);
+            }
+        }
         if let Ok(p) = std::env::var("LOCALAPPDATA") {
             candidates.push(PathBuf::from(p).join("Tube DPI").join("WebView2-admin"));
         }
@@ -458,4 +465,101 @@ pub fn kill_in_dir(dir: &Path, except: &Path) -> usize {
 /// Выгрузить драйвер WinDivert, чтобы установщик мог заменить WinDivert64.sys (занят, пока драйвер загружен).
 pub fn stop_windivert() {
     ok("sc", &["stop", "WinDivert"]);
+}
+
+// ---------- Сброс зависших соединений ----------
+
+/// Программы, которым мешают старые соединения: Discord целиком, браузеры — только к адресам YouTube и Discord.
+const DISCORD_APPS: [&str; 3] = ["discord.exe", "discordptb.exe", "discordcanary.exe"];
+const BROWSERS: [&str; 9] =
+    ["chrome.exe", "msedge.exe", "firefox.exe", "browser.exe", "opera.exe", "brave.exe", "vivaldi.exe", "yandex.exe", "arc.exe"];
+
+/// Сайты, адреса которых сбрасываются у браузеров (плюс видеоузел сети).
+const RESET_HOSTS: [&str; 12] = [
+    "www.youtube.com",
+    "youtube.com",
+    "m.youtube.com",
+    "i.ytimg.com",
+    "yt3.ggpht.com",
+    "youtubei.googleapis.com",
+    "redirector.googlevideo.com",
+    "discord.com",
+    "gateway.discord.gg",
+    "cdn.discordapp.com",
+    "media.discordapp.net",
+    "discord.gg",
+];
+
+/// Обрывает TCP-соединения (IPv4), открытые до включения рабочей стратегии: через неподходящую стратегию
+/// или без обхода они зависают, и браузер с Discord минуту-две ждут их таймаута, хотя обход уже работает.
+/// Discord — все соединения на 443, браузеры — только к адресам YouTube и Discord (остальные вкладки и загрузки
+/// не трогаются). Возвращает, сколько соединений сброшено.
+pub fn reset_connections(video_host: Option<&str>) -> usize {
+    use std::collections::HashSet;
+    use std::net::{IpAddr, ToSocketAddrs};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetExtendedTcpTable, SetTcpEntry, MIB_TCPROW_LH, MIB_TCPROW_LH_0, MIB_TCPROW_OWNER_PID, MIB_TCP_STATE_DELETE_TCB,
+        MIB_TCP_STATE_ESTAB, MIB_TCP_STATE_SYN_SENT, TCP_TABLE_OWNER_PID_ALL,
+    };
+    const AF_INET: u32 = 2;
+
+    let mut ips: HashSet<u32> = HashSet::new();
+    for host in RESET_HOSTS.iter().copied().chain(video_host) {
+        if let Ok(addrs) = (host, 443).to_socket_addrs() {
+            for a in addrs {
+                if let IpAddr::V4(v4) = a.ip() {
+                    ips.insert(u32::from_ne_bytes(v4.octets()));
+                }
+            }
+        }
+    }
+
+    let mut size = 0u32;
+    unsafe { GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) };
+    if size == 0 {
+        return 0;
+    }
+    let mut buf = vec![0u8; size as usize + 4096];
+    size = buf.len() as u32;
+    if unsafe { GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) } != 0 {
+        return 0;
+    }
+    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
+    let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID, count) };
+    let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
+    let mut n = 0;
+    for r in rows {
+        let state = r.dwState as i32;
+        if state != MIB_TCP_STATE_ESTAB && state != MIB_TCP_STATE_SYN_SENT {
+            continue;
+        }
+        let port = u16::from_be(r.dwRemotePort as u16);
+        if port != 443 && port != 80 {
+            continue;
+        }
+        let name = names
+            .entry(r.dwOwningPid)
+            .or_insert_with(|| {
+                process_path(r.dwOwningPid)
+                    .and_then(|p| Path::new(&p).file_name().map(|f| f.to_string_lossy().to_lowercase()))
+                    .unwrap_or_default()
+            })
+            .clone();
+        let discord = DISCORD_APPS.contains(&name.as_str());
+        let browser = BROWSERS.contains(&name.as_str()) && ips.contains(&r.dwRemoteAddr);
+        if !discord && !browser {
+            continue;
+        }
+        let row = MIB_TCPROW_LH {
+            Anonymous: MIB_TCPROW_LH_0 { dwState: MIB_TCP_STATE_DELETE_TCB as u32 },
+            dwLocalAddr: r.dwLocalAddr,
+            dwLocalPort: r.dwLocalPort,
+            dwRemoteAddr: r.dwRemoteAddr,
+            dwRemotePort: r.dwRemotePort,
+        };
+        if unsafe { SetTcpEntry(&row) } == 0 {
+            n += 1;
+        }
+    }
+    n
 }

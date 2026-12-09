@@ -19,6 +19,7 @@
   !insertmacro TubeDpiStop
   ${If} $UpdateMode <> 1
     nsExec::Exec `"$SYSDIR\schtasks.exe" /Delete /TN "Tube DPI" /F`
+    RMDir /r "$INSTDIR\WebView2"
   ${EndIf}
   RMDir /r "$INSTDIR\update"
 !macroend
