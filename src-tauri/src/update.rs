@@ -276,6 +276,11 @@ pub fn apply(args: &[String]) {
     let exe = PathBuf::from(exe);
     let dir = setup.parent().map(Path::to_path_buf).unwrap_or_default();
     let mut log = Vec::new();
+    // 0. Обновление ставит служба: остановить её (pid — её процесс), она держит exe и драйвер.
+    let service = crate::service::installed();
+    if service {
+        crate::service::stop();
+    }
     // 1. Дождаться выхода приложения (до 15 с), затем завершить принудительно.
     if !crate::system::wait_process(pid, 15_000) {
         log.push("приложение не закрылось — завершаю".to_string());
@@ -285,11 +290,18 @@ pub fn apply(args: &[String]) {
     let app_dir = exe.parent().map(Path::to_path_buf).unwrap_or_default();
     let before = file_hash(&exe);
     let mut ok = false;
+    // Сеансы пользователей, где была открыта программа: после установки она запускается там снова.
+    let mut sessions: Vec<u32> = Vec::new();
     for attempt in 1..=2 {
         // 2. Всё, что держит файлы программы: оставшиеся TubeDPI.exe и winws2.exe из её папки, драйвер WinDivert.
-        let killed = crate::system::kill_in_dir(&app_dir, &dir);
+        let (killed, s) = crate::system::kill_in_dir(&app_dir, &dir);
         if killed > 0 {
             log.push(format!("завершено процессов: {killed}"));
+        }
+        for x in s {
+            if !sessions.contains(&x) {
+                sessions.push(x);
+            }
         }
         crate::system::stop_windivert();
         std::thread::sleep(Duration::from_millis(800));
@@ -309,6 +321,14 @@ pub fn apply(args: &[String]) {
     }
     let _ = std::fs::write(dir.join("update.log"), log.join("\n"));
     // 4. Запустить программу (новую или, если не вышло, прежнюю) — в трей, если окно было закрыто.
+    //    Помощник службы работает от имени системы: программа запускается в сеансах пользователей от их имени.
+    let flag = if minimized { "--minimized" } else { "" };
+    if service && !sessions.is_empty() {
+        let started = sessions.iter().filter(|s| crate::system::launch_in_session(**s, &exe, flag)).count();
+        if started > 0 {
+            return;
+        }
+    }
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&app_dir);
     if minimized {

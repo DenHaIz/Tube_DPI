@@ -68,14 +68,7 @@ pub fn run(engine_dir: &Path, out: PathBuf, filter: Option<String>) {
         if filter.as_ref().is_some_and(|f| !s.id.contains(f.as_str())) {
             continue;
         }
-        let args = match strategies::build_args(&paths, &s.id, &opts) {
-            Ok(a) => a,
-            Err(e) => {
-                w(format!("{}: {e}", s.id));
-                continue;
-            }
-        };
-        if let Err(e) = engine.start(&paths.bin, &args, &s.id) {
+        if let Err(e) = engine.start_local(&paths, &s.id, &opts) {
             w(format!("{}: запуск: {e}", s.id));
             continue;
         }

@@ -39,6 +39,13 @@ pub fn set_log_file(path: &Path) {
 const LOG_FILE_MAX: u64 = 4 * 1024 * 1024;
 static LOG_FILE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Сколько строк записано в журнал за всё время: служба отдаёт программе только новые строки.
+static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub fn log_seq() -> u64 {
+    LOG_SEQ.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn push_log(log: &Log, line: impl Into<String>) {
     let line = line.into();
     if let Some(f) = LOG_FILE.get() {
@@ -58,6 +65,7 @@ pub fn push_log(log: &Log, line: impl Into<String>) {
         l.pop_front();
     }
     l.push_back(line);
+    LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Служебные строки winws2 при каждом запуске (~30 штук: версия, загрузка списков) — в журнал не пишутся.
@@ -83,6 +91,16 @@ pub struct Engine {
     /// Номер запуска: растёт при каждом старте, по нему проверка понимает, к какому запуску относится.
     pub generation: u64,
     pub log: Log,
+    /// Движок в службе (программа без прав): запуск и состояние — через канал.
+    remote: Option<Remote>,
+}
+
+#[derive(Default)]
+struct Remote {
+    /// Строки журнала службы, уже перенесённые в журнал программы.
+    seq: u64,
+    /// Последнее состояние службы и когда оно получено (опрос не чаще, чем раз в 300 мс).
+    last: Option<(std::time::Instant, crate::service::Status)>,
 }
 
 // HANDLE задания используется только под Mutex.
@@ -104,11 +122,64 @@ impl Engine {
             }
             job
         };
-        Self { child: None, job, strategy: None, generation: 0, log }
+        Self { child: None, job, strategy: None, generation: 0, log, remote: None }
+    }
+
+    /// Движок в службе: состояние берётся у неё (если она уже запустила стратегию — продолжить с ней).
+    pub fn new_remote(log: Log) -> Self {
+        let mut e = Self { child: None, job: std::ptr::null_mut(), strategy: None, generation: 0, log, remote: Some(Remote { seq: u64::MAX, last: None }) };
+        if let Some(st) = e.remote_status(true) {
+            e.strategy = st.strategy.filter(|_| st.running);
+        }
+        e
+    }
+
+    /// Запуск стратегии: сам (с правами) или через службу. Аргументы собираются из имени и настроек.
+    pub fn start(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options) -> anyhow::Result<()> {
+        if self.remote.is_some() {
+            crate::service::command(&crate::service::Request::Start { id: id.to_string(), options: opts.clone() })?;
+            self.generation += 1;
+            self.strategy = Some(id.to_string());
+            if let Some(r) = self.remote.as_mut() {
+                r.last = None;
+            }
+            return Ok(());
+        }
+        self.start_local(paths, id, opts)
+    }
+
+    pub fn start_local(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options) -> anyhow::Result<()> {
+        let args = crate::strategies::build_args(paths, id, opts)?;
+        self.spawn(&paths.bin, &args, id)
+    }
+
+    /// Состояние службы (с кэшем); новые строки её журнала переносятся в журнал программы.
+    fn remote_status(&mut self, fresh: bool) -> Option<crate::service::Status> {
+        let r = self.remote.as_mut()?;
+        if !fresh {
+            if let Some((t, st)) = &r.last {
+                if t.elapsed() < std::time::Duration::from_millis(300) {
+                    return Some(st.clone());
+                }
+            }
+        }
+        let since = r.seq;
+        let resp = crate::service::call(&crate::service::Request::Status { since }).ok()?;
+        let mut st = resp.status?;
+        let lines = std::mem::take(&mut st.lines);
+        let r = self.remote.as_mut()?;
+        r.seq = st.seq;
+        r.last = Some((std::time::Instant::now(), st.clone()));
+        if since != u64::MAX {
+            for l in lines {
+                push_log(&self.log, l);
+            }
+        }
+        Some(st)
     }
 
     /// Запускает winws2 с готовыми аргументами; предыдущий экземпляр останавливается.
-    pub fn start(&mut self, bin_dir: &Path, args: &[String], strategy: &str) -> anyhow::Result<()> {
+    fn spawn(&mut self, bin_dir: &Path, args: &[String], strategy: &str) -> anyhow::Result<()> {
         self.stop();
         self.generation += 1;
         let exe = bin_dir.join("winws2.exe");
@@ -148,6 +219,16 @@ impl Engine {
     }
 
     pub fn stop(&mut self) {
+        if self.remote.is_some() {
+            if self.strategy.is_some() || self.remote_status(false).is_some_and(|s| s.running) {
+                let _ = crate::service::command(&crate::service::Request::Stop);
+            }
+            if let Some(r) = self.remote.as_mut() {
+                r.last = None;
+            }
+            self.strategy = None;
+            return;
+        }
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
@@ -157,11 +238,21 @@ impl Engine {
     }
 
     pub fn pid(&self) -> Option<u32> {
+        if let Some(r) = &self.remote {
+            return r.last.as_ref().and_then(|(_, s)| s.pid);
+        }
         self.child.as_ref().map(|c| c.id())
     }
 
     /// Работает ли процесс; если он сам завершился — пишет код выхода в журнал.
     pub fn is_running(&mut self) -> bool {
+        if self.remote.is_some() {
+            let Some(st) = self.remote_status(false) else { return false };
+            if !st.running && self.strategy.is_some() {
+                self.strategy = None;
+            }
+            return st.running;
+        }
         let exited = match self.child.as_mut() {
             None => return false,
             Some(c) => c.try_wait().ok().flatten(),
@@ -178,6 +269,9 @@ impl Engine {
 
 impl Drop for Engine {
     fn drop(&mut self) {
+        if self.remote.is_some() {
+            return;
+        }
         self.stop();
         if !self.job.is_null() {
             unsafe { CloseHandle(self.job) };

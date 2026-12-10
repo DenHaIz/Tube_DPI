@@ -28,7 +28,7 @@
     <div class="grid">
       <div class="col" id="col-main">
         <!-- Обход. -->
-        <section class="card main-card" id="bypass-card">
+        <section class="card main-card">
           <div class="main-row">
             <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 2.6v5.6c0 4.4-3 8-7 9.8-4-1.8-7-5.4-7-9.8V5.6z"/></svg></span>
             <div class="main-text">
@@ -40,7 +40,7 @@
           <div class="progress hidden" id="progress"><div class="progress-bar" id="progress-bar"></div></div>
           <div class="checks" id="checks"></div>
           <div class="actions bypass-actions">
-            <button class="btn" id="open-strategy">Стратегия: <b id="strategy-name">—</b><span class="chev">›</span></button>
+            <button class="btn" id="open-strategy">Стратегия <b id="strategy-name">—</b><span class="chev">›</span></button>
             <button class="btn" id="pick">Подобрать</button>
             <button class="btn" id="check" title="Проверить, открываются ли сайты">Проверить</button>
           </div>
@@ -64,11 +64,11 @@
 
         <!-- Главные настройки — прямо на экране (на широком окне они в колонке настроек). -->
         <section class="card quick-card" id="quick">
-          <div class="row"><span class="row-title">Запускать вместе с Windows</span>
+          <!-- Строки появляются по порядку, пока помещаются (app.js, layout). -->
+          <div class="row quick-extra hidden"><span class="row-title">Запускать вместе с Windows</span>
             <button class="switch" role="switch" data-flag="autostart" aria-label="Запускать вместе с Windows"><span class="switch-knob"></span></button></div>
-          <div class="row"><span class="row-title">Автосмена стратегии</span>
+          <div class="row quick-extra hidden"><span class="row-title">Автосмена стратегии</span>
             <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
-          <!-- Появляются, если хватает места. -->
           <div class="row row-stack quick-extra hidden"><span class="row-title">Тема</span>
             <div class="segmented theme-seg" aria-label="Тема">
               <button data-v="system">Как в Windows</button><button data-v="light">Светлая</button><button data-v="dark">Тёмная</button><button data-v="oled">OLED</button>
@@ -119,7 +119,7 @@
         <div class="row only-wide"><span class="row-title">Автосмена стратегии</span>
           <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
         <div class="row row-stack"><span class="row-title">Тема</span>
-          <div class="segmented theme-seg" id="theme" aria-label="Тема">
+          <div class="segmented theme-seg" aria-label="Тема">
             <button data-v="system">Как в Windows</button><button data-v="light">Светлая</button><button data-v="dark">Тёмная</button><button data-v="oled">OLED</button>
           </div></div>
       </div>
@@ -135,7 +135,7 @@
 
       <button class="disclosure" data-toggle="advanced" aria-expanded="false">Дополнительно <span class="chev">›</span></button>
       <div class="group collapse" id="advanced"><div class="inner">
-        <div class="row"><span class="row-title">Обход для видео (YouTube WS)</span>
+        <div class="row"><span class="row-title" title="Режим YouTube WS из стратегий Flowseal">Обход для видео</span>
           <select class="select" id="ws" aria-label="Обход для видео">
             <option value="ws-disorder">Обычный</option>
             <option value="ws-disorder2">Усиленный</option>
@@ -201,7 +201,6 @@
     </div>
   </div>
 
-  <div class="toasts" id="toasts"></div>
   <div class="notices" id="notices" aria-live="polite"></div>
   <script src="app.js"></script>
 </body>

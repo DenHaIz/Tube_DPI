@@ -8,6 +8,7 @@ mod settings;
 mod strategies;
 mod system;
 mod tgproxy;
+mod service;
 mod tray;
 mod update;
 
@@ -122,8 +123,7 @@ impl App {
             anyhow::bail!("нет стратегии {id}");
         }
         let opts = self.settings.lock().unwrap().options.clone();
-        let args = strategies::build_args(&self.paths, id, &opts)?;
-        self.engine.lock().unwrap().start(&self.paths.bin, &args, id)
+        self.engine.lock().unwrap().start(&self.paths, id, &opts)
     }
 
     /// Запуск из подбора: отмена проверяется под той же блокировкой движка, что и ручной выбор,
@@ -132,12 +132,11 @@ impl App {
         if !self.known(id) {
             anyhow::bail!("нет стратегии {id}");
         }
-        let args = strategies::build_args(&self.paths, id, opts)?;
         let mut engine = self.engine.lock().unwrap();
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        engine.start(&self.paths.bin, &args, id)?;
+        engine.start(&self.paths, id, opts)?;
         Ok(true)
     }
 
@@ -156,9 +155,11 @@ impl App {
         if engine.strategy.is_some() && engine.strategy == selected {
             return;
         }
-        match selected.filter(|id| self.known(id)).and_then(|id| strategies::build_args(&self.paths, &id, &opts).ok().map(|a| (id, a))) {
-            Some((id, args)) => {
-                let _ = engine.start(&self.paths.bin, &args, &id);
+        match selected.filter(|id| self.known(id)) {
+            Some(id) => {
+                if engine.start(&self.paths, &id, &opts).is_err() {
+                    engine.stop();
+                }
             }
             None => engine.stop(),
         }
@@ -186,7 +187,7 @@ impl App {
             paths,
             settings_path,
             settings: Mutex::new(settings),
-            engine: Mutex::new(Engine::new(log.clone())),
+            engine: Mutex::new(if service::remote() { Engine::new_remote(log.clone()) } else { Engine::new(log.clone()) }),
             log,
             picking: Mutex::new(None),
             pick_full: AtomicBool::new(true),
@@ -283,7 +284,13 @@ fn get_state(app: AppHandle, st: AppState) -> StateDto {
     }
 }
 
+/// Идентификатор из tauri.conf.json: по нему плагин single-instance называет своё окно.
+const APP_ID: &str = "com.tube.dpi.desktop";
+
+/// Можно управлять движком: с правами администратора или через службу.
 static ELEVATED: AtomicBool = AtomicBool::new(false);
+/// Процесс действительно с правами администратора (папка WebView2, уборка папки программы).
+static ADMIN: AtomicBool = AtomicBool::new(false);
 static INSTALLED: AtomicBool = AtomicBool::new(false);
 
 // ---------- Обновления ----------
@@ -316,10 +323,10 @@ async fn check_for_update(app: &AppHandle, st: &Arc<App>) {
     }
 }
 
-/// Ставить обновление само можно только установленной в Program Files версии с правами администратора:
-/// в папку, куда пишут обычные пользователи, установщик могли бы подменить.
+/// Ставить обновление само можно только установленной в Program Files версии — через службу или с правами
+/// администратора: в папку, куда пишут обычные пользователи, установщик могли бы подменить.
 fn can_self_update() -> bool {
-    INSTALLED.load(Ordering::Relaxed) && ELEVATED.load(Ordering::Relaxed) && system::in_program_files()
+    INSTALLED.load(Ordering::Relaxed) && (service::remote() || ADMIN.load(Ordering::Relaxed)) && system::in_program_files()
 }
 
 async fn install_update_now(app: &AppHandle, st: &Arc<App>) -> Result<(), String> {
@@ -330,6 +337,20 @@ async fn install_update_now(app: &AppHandle, st: &Arc<App>) -> Result<(), String
             return Ok(());
         }
         *u = Some("Скачиваю…".into());
+    }
+    if service::remote() {
+        // Скачивает, проверяет и ставит служба; помощник закроет программу и запустит новую версию.
+        let show = app.get_webview_window("main").is_some_and(|w| w.is_visible().unwrap_or(false));
+        *st.updating.lock().unwrap() = Some("Устанавливаю…".into());
+        st.changed();
+        st.log(format!("обновление до {}: ставит служба", info.version));
+        let r = tokio::task::spawn_blocking(move || service::command(&service::Request::Update { show })).await;
+        if let Err(e) = r.map_err(|e| e.to_string()).and_then(|r| r.map_err(|e| e.to_string())) {
+            *st.updating.lock().unwrap() = None;
+            st.changed();
+            return Err(e);
+        }
+        return Ok(());
     }
     st.log(format!("обновление до {}: скачиваю", info.version));
     let st2 = st.clone();
@@ -505,7 +526,15 @@ fn spawn_reset(st: Arc<App>) {
             return;
         }
         let host = st.settings.lock().unwrap().video_host.clone();
-        let n = tokio::task::spawn_blocking(move || system::reset_connections(host.as_deref())).await.unwrap_or(0);
+        let n = tokio::task::spawn_blocking(move || {
+            if service::remote() {
+                service::call(&service::Request::Reset { video_host: host }).ok().and_then(|r| r.count).unwrap_or(0)
+            } else {
+                system::reset_connections(host.as_deref())
+            }
+        })
+        .await
+        .unwrap_or(0);
         if n > 0 {
             st.log(format!("сброшено зависших соединений: {n}"));
         }
@@ -549,9 +578,19 @@ fn restart_current(st: &Arc<App>) -> Result<(), String> {
     Ok(())
 }
 
+/// Режим IP-списка пишется в папку программы: через службу или с правами администратора.
+fn apply_ipset(st: &App, mode: IpsetMode) -> anyhow::Result<()> {
+    if service::remote() {
+        service::command(&service::Request::Ipset { mode })?;
+        Ok(())
+    } else {
+        strategies::set_ipset_mode(&st.paths, mode)
+    }
+}
+
 #[tauri::command]
 fn set_ipset(mode: IpsetMode, st: AppState) -> Result<(), String> {
-    strategies::set_ipset_mode(&st.paths, mode).map_err(|e| e.to_string())?;
+    apply_ipset(&st, mode).map_err(|e| e.to_string())?;
     *st.ipset.lock().unwrap() = strategies::ipset_mode(&st.paths);
     st.settings.lock().unwrap().ipset = Some(mode);
     st.save();
@@ -594,7 +633,7 @@ fn open_telegram(st: &App) {
     system::open(&link);
 }
 
-/// Асинхронная: schtasks и PowerShell для автозапуска не должны держать окно.
+/// Асинхронная: обращение к службе за автозапуском не должно держать окно.
 #[tauri::command]
 async fn set_flag(name: String, value: bool, app: AppHandle, st: AppState<'_>) -> Result<(), String> {
     let st = st.inner().clone();
@@ -603,15 +642,20 @@ async fn set_flag(name: String, value: bool, app: AppHandle, st: AppState<'_>) -
         "check_updates" => st.settings.lock().unwrap().check_updates = value,
         "auto_update" => st.settings.lock().unwrap().auto_update = value,
         "autostart" => {
-            // Задача с наивысшими правами запускает exe без окна UAC: только из папки, куда пишет лишь
-            // администратор (установка в Program Files), иначе любая программа могла бы подменить exe.
-            if value && !(INSTALLED.load(Ordering::Relaxed) && system::in_program_files()) {
-                return Err("Запуск вместе с Windows — только у версии, установленной в Program Files".into());
+            // Автозапуск — значение HKLM\…\Run: программа стартует при входе любого пользователя без прав
+            // и без окна UAC, движком управляет служба. Только у установленной версии.
+            if !(INSTALLED.load(Ordering::Relaxed) && system::in_program_files()) {
+                return Err("Запуск вместе с Windows — только у установленной версии".into());
             }
-            let exe = std::env::current_exe().map_err(|e| e.to_string())?;
             tokio::task::spawn_blocking(move || {
-                let r = system::set_autostart(value, &exe);
-                AUTOSTART.store(system::autostart_enabled(), Ordering::Relaxed);
+                let r = if service::remote() {
+                    service::command(&service::Request::Autostart { on: value }).map(|_| ())
+                } else if ADMIN.load(Ordering::Relaxed) {
+                    service::set_run_value(value)
+                } else {
+                    Err(anyhow::anyhow!("служба Tube DPI не отвечает"))
+                };
+                AUTOSTART.store(service::autostart_enabled(), Ordering::Relaxed);
                 r
             })
             .await
@@ -636,7 +680,11 @@ fn tg_open(st: AppState) {
 async fn stop_conflicts(st: AppState<'_>) -> Result<Vec<system::Conflict>, String> {
     let pid = own_pid(&st);
     tokio::task::spawn_blocking(move || {
-        system::stop_conflicts(pid);
+        if service::remote() {
+            let _ = service::command(&service::Request::StopConflicts);
+        } else {
+            system::stop_conflicts(pid);
+        }
         std::thread::sleep(Duration::from_millis(800));
         system::conflicts(pid)
     })
@@ -1003,7 +1051,9 @@ fn tg_start(app: &AppHandle, st: &Arc<App>) {
     let st2 = st.clone();
     let _ = app;
     tauri::async_runtime::spawn(async move {
-        // Быстрое «выключить — включить»: прошлый слушатель мог ещё не освободить порт — дать ему закрыться.
+        // Порт всегда один и тот же (settings.tg_port, секрет тоже хранится): профиль прокси в Telegram добавляется
+        // один раз. Порт занят — прошлый слушатель (быстрое «выключить — включить», перезапуск после обновления)
+        // ещё не закрылся: ждать до минуты, а не сдаваться через 2 секунды.
         let mut tries = 0;
         let res = loop {
             let logger: Arc<dyn Fn(String) + Send + Sync> = {
@@ -1013,9 +1063,9 @@ fn tg_start(app: &AppHandle, st: &Arc<App>) {
             let r = tgproxy::run(cfg.clone(), rx.clone(), logger).await;
             let stopped = *rx.borrow();
             match r {
-                Err(e) if !stopped && tries < 5 && e.to_string().contains("занят") => {
+                Err(e) if !stopped && tries < 60 && e.to_string().contains("занят") => {
                     tries += 1;
-                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    tokio::time::sleep(Duration::from_millis(if tries < 5 { 400 } else { 1000 })).await;
                 }
                 other => break other,
             }
@@ -1054,7 +1104,7 @@ fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     let st = app.state::<Arc<App>>();
     // Окно создаётся из кода, а не из tauri.conf.json: нужна своя папка данных WebView2 (system::webview_dir).
     let config = app.config().app.windows.first().cloned().expect("window config");
-    let data_dir = system::webview_dir(ELEVATED.load(Ordering::Relaxed));
+    let data_dir = system::webview_dir(ADMIN.load(Ordering::Relaxed));
     let look = st.settings.lock().unwrap().look();
     let dark = look != "light";
     st.theme_applied.store(if dark { 2 } else { 1 }, Ordering::Relaxed);
@@ -1128,6 +1178,20 @@ pub fn run() {
         update::apply(&args[2..]);
         return;
     }
+    // Служба и её установка (из установщика, с правами администратора).
+    match args.get(1).map(String::as_str) {
+        Some("--service") => return service::run_dispatcher(),
+        Some("--install-service") => std::process::exit(if service::install().is_ok() { 0 } else { 1 }),
+        Some("--uninstall-service") => {
+            service::uninstall();
+            if args.iter().any(|a| a == "--purge") {
+                system::remove_user_data(args.iter().any(|a| a == "--settings"));
+            }
+            return;
+        }
+        Some("--stop-service") => return service::stop(),
+        _ => {}
+    }
     // Диагностика без окна (нужны права администратора):
     //   --diag <файл> [часть имени] — каждая стратегия проверками приложения и curl;
     //   --diag-pick <файл> — настоящий автоподбор с настройками рядом с файлом, журнал — в файл.
@@ -1158,32 +1222,67 @@ pub fn run() {
         return;
     }
     let minimized = std::env::args().any(|a| a == "--minimized");
-    // WinDivert работает только с правами администратора: без них — перезапуск через UAC.
-    // Отказались в окне UAC — приложение открывается без обхода и говорит, почему.
-    let elevated = system::is_elevated();
-    let no_elevate = std::env::args().any(|a| a == "--no-elevate");
-    if !elevated && !no_elevate && system::relaunch_elevated() {
+    // Программа уже работает (у этого пользователя): показать её окно (при автозапуске — ничего), вторую копию
+    // не запускать и прав не просить.
+    if system::show_running_instance(APP_ID) {
         return;
     }
-    ELEVATED.store(elevated, Ordering::Relaxed);
+    let elevated = system::is_elevated();
+    let no_elevate = std::env::args().any(|a| a == "--no-elevate");
     INSTALLED.store(update::installed(), Ordering::Relaxed);
+    // Установленная версия работает без прав: движком управляет служба (ставится установщиком). Нет службы
+    // (поставлена старым установщиком) — один раз окно UAC для её установки, дальше права не нужны.
+    let mut remote = false;
+    if INSTALLED.load(Ordering::Relaxed) && system::in_program_files() && !no_elevate {
+        remote = service::connect();
+        if !remote {
+            let installed = if elevated { service::install().is_ok() } else { system::run_elevated_wait("--install-service") };
+            if installed {
+                for _ in 0..20 {
+                    std::thread::sleep(Duration::from_millis(250));
+                    if service::connect() {
+                        remote = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    // Портативная версия (или служба не встала): WinDivert — только с правами, перезапуск через UAC.
+    // Отказались в окне UAC — приложение открывается без обхода и говорит, почему.
+    if !remote && !elevated && !no_elevate && system::relaunch_elevated() {
+        return;
+    }
+    ELEVATED.store(elevated || remote, Ordering::Relaxed);
+    ADMIN.store(elevated, Ordering::Relaxed);
     // Один криптопровайдер rustls на всё приложение: иначе WebSocket к Telegram падает,
     // если в сборку попадут сразу ring и aws-lc-rs.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_window(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            // Второй запуск при входе в Windows (--minimized) окно не открывает.
+            if !args.iter().any(|a| a == "--minimized") {
+                show_window(app)
+            }
+        }))
         .setup(move |app| {
             let handle = app.handle().clone();
+            system::accept_instance_messages(APP_ID);
             let engine_dir = engine_dir(&handle);
             let config_dir = app.path().app_config_dir()?;
             engine::set_log_file(&config_dir.join("tube-dpi.log"));
             let st = App::new(&engine_dir, config_dir.join("settings.json"));
-            st.log(format!("Tube DPI {} · движок {} · права администратора: {}", app.package_info().version, engine_dir.display(), ELEVATED.load(Ordering::Relaxed)));
-            if ELEVATED.load(Ordering::Relaxed) {
+            let mode = if service::remote() { "через службу" } else if ADMIN.load(Ordering::Relaxed) { "с правами администратора" } else { "без прав" };
+            st.log(format!("Tube DPI {} · движок {} · {mode}", app.package_info().version, engine_dir.display()));
+            if ADMIN.load(Ordering::Relaxed) {
                 system::remove_old_webview_dir();
             }
-            st.log(format!("WebView2: {}", system::webview_dir(ELEVATED.load(Ordering::Relaxed)).display()));
+            // Данные WebView2 прежних версий, работавших с правами администратора, — больше не нужны.
+            if !ADMIN.load(Ordering::Relaxed) {
+                system::remove_admin_webview_dir();
+            }
+            st.log(format!("WebView2: {}", system::webview_dir(ADMIN.load(Ordering::Relaxed)).display()));
             app.manage(st.clone());
             if let Some(u) = update::last_update(&app.package_info().version.to_string()) {
                 for line in u.log.lines() {
@@ -1203,7 +1302,8 @@ pub fn run() {
             let st3 = st.clone();
             tauri::async_runtime::spawn(async move {
                 tokio::time::sleep(Duration::from_secs(60)).await;
-                if st3.updating.lock().unwrap().is_none() {
+                // Через службу папку программы убирает служба (у программы нет прав писать туда).
+                if st3.updating.lock().unwrap().is_none() && ADMIN.load(Ordering::Relaxed) && !service::remote() {
                     let _ = tokio::task::spawn_blocking(update::cleanup).await;
                 }
             });
@@ -1216,30 +1316,25 @@ pub fn run() {
             let st2 = st.clone();
             let h2 = handle.clone();
             tauri::async_runtime::spawn(async move {
-                let elevated = ELEVATED.load(Ordering::Relaxed);
-                let task = tokio::task::spawn_blocking(system::autostart_enabled).await.unwrap_or(false);
-                let wanted = st2.settings.lock().unwrap().autostart;
-                if task && !wanted {
-                    // Задача была создана до 1.0.2 (выбор тогда не запоминался).
-                    st2.settings.lock().unwrap().autostart = true;
+                let can = ELEVATED.load(Ordering::Relaxed);
+                // Автозапуск: значение HKLM\…\Run (служба переносит туда задачу планировщика прежних версий).
+                let auto = service::autostart_enabled();
+                AUTOSTART.store(auto, Ordering::Relaxed);
+                if st2.settings.lock().unwrap().autostart != auto {
+                    st2.settings.lock().unwrap().autostart = auto;
                     st2.save();
-                } else if !task && wanted && ELEVATED.load(Ordering::Relaxed) && INSTALLED.load(Ordering::Relaxed) && system::in_program_files() {
-                    // Переустановка с удалением старой версии убрала задачу — вернуть.
-                    if let Ok(exe) = std::env::current_exe() {
-                        let ok = tokio::task::spawn_blocking(move || system::set_autostart(true, &exe).is_ok()).await.unwrap_or(false);
-                        st2.log(format!("автозапуск восстановлен: {ok}"));
-                    }
                 }
-                AUTOSTART.store(tokio::task::spawn_blocking(system::autostart_enabled).await.unwrap_or(false), Ordering::Relaxed);
-                if !elevated {
+                if !can {
                     st2.notice("Нужны права администратора — перезапустите Tube DPI от имени администратора");
                     return;
                 }
-                let _ = tokio::task::spawn_blocking(system::enable_tcp_timestamps).await;
+                if ADMIN.load(Ordering::Relaxed) && !service::remote() {
+                    let _ = tokio::task::spawn_blocking(system::enable_tcp_timestamps).await;
+                }
                 // Обновление перезаписывает ipset-all.txt — вернуть выбранный режим.
                 let wanted_ipset = st2.settings.lock().unwrap().ipset;
                 if let Some(mode) = wanted_ipset {
-                    if strategies::ipset_mode(&st2.paths) != mode && strategies::set_ipset_mode(&st2.paths, mode).is_ok() {
+                    if strategies::ipset_mode(&st2.paths) != mode && apply_ipset(&st2, mode).is_ok() {
                         *st2.ipset.lock().unwrap() = strategies::ipset_mode(&st2.paths);
                         st2.log("режим IP-списка восстановлен после обновления");
                     }
@@ -1251,8 +1346,14 @@ pub fn run() {
                 if tg {
                     tg_start(&h2, &st2);
                 }
+                if !enabled {
+                    // Служба могла остаться с запущенной стратегией от прошлого сеанса — обход выключен.
+                    st2.stop();
+                }
                 if enabled {
-                    let conflicts = tokio::task::spawn_blocking(|| system::conflicts(None)).await.unwrap_or_default();
+                    // Свой winws2 (уже запущенный службой) — не чужой обходчик.
+                    let own = own_pid(&st2);
+                    let conflicts = tokio::task::spawn_blocking(move || system::conflicts(own)).await.unwrap_or_default();
                     if !conflicts.is_empty() {
                         st2.notice("Работает другой обходчик (zapret или GoodbyeDPI) — остановите его в окне Tube DPI");
                     } else {

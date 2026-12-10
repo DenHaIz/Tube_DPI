@@ -13,12 +13,17 @@ const CHECKS = [
   { id: 'discord', title: 'Discord' }
 ]
 
+// Ошибка действия — тем же всплывающим сообщением внизу, что и остальные сообщения.
 function toast(text) {
   const el = document.createElement('div')
-  el.className = 'toast'
+  el.className = 'notice-toast error'
+  el.setAttribute('role', 'status')
   el.textContent = text
-  $('toasts').appendChild(el)
-  setTimeout(() => el.remove(), 2600)
+  $('notices').appendChild(el)
+  setTimeout(() => {
+    el.classList.add('out')
+    setTimeout(() => el.remove(), 300)
+  }, 4000)
 }
 
 async function call(cmd, args) {
@@ -43,48 +48,82 @@ function place(node, slot) {
   if (node.parentElement !== slot) slot.appendChild(node)
 }
 
-function overflows(col) {
-  return col.scrollHeight > col.clientHeight + 1
+// Влезает ли содержимое колонки. slack — запас для того, чего ещё нет на экране: показанное не убирается,
+// пока помещается, а новое появляется с запасом — у границы ничего не мигает туда-сюда при изменении окна.
+function overflows(col, slack = 0) {
+  if (!slack) return col.scrollHeight > col.clientHeight + 1
+  // scrollHeight не меньше высоты колонки — запас проверяется на колонке, временно ниже на slack.
+  const h = col.clientHeight
+  col.style.maxHeight = `${h - slack}px`
+  const over = col.scrollHeight > col.clientHeight + 1
+  col.style.maxHeight = ''
+  return over
 }
 
-// FLIP: запомнить места карточек до перестройки и плавно перевезти их на новые (только transform —
-// работает на видеокарте, между перестройками нагрузки нет).
+// Плавный переезд: запомнить места карточек до перестройки и перевезти их на новые. Только сдвиг (transform:
+// translate), без масштаба — раньше карточки растягивались вместе с текстом, и он выглядел кривым.
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
-function flip(change) {
-  const items = [...document.querySelectorAll('.card, .col > .panel, .slot-card > .panel')]
-  const before = new Map(items.map((el) => [el, el.getBoundingClientRect()]))
-  change()
-  if (reduceMotion.matches) return
-  for (const el of items) {
-    const a = before.get(el)
-    const b = el.getBoundingClientRect()
-    if (!a.width || !b.width || el.offsetParent === null) continue
-    const dx = a.left - b.left
-    const dy = a.top - b.top
-    const sx = a.width / b.width
-    const sy = a.height / b.height
-    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && Math.abs(sx - 1) < 0.01 && Math.abs(sy - 1) < 0.01) continue
-    el.animate(
-      [
-        { transformOrigin: 'top left', transform: `translate(${dx}px, ${dy}px) scale(${sx}, ${sy})` },
-        { transformOrigin: 'top left', transform: 'none' }
-      ],
-      { duration: 450, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }
-    )
-  }
+const animated = () => [...document.querySelectorAll('.card:not(.hidden), .col > .panel, .slot-card > .panel, #quick .row:not(.hidden)')]
+
+// Ширина колонки — в rem (шрифт растёт с окном): три колонки появляются, только когда каждой хватает места.
+// У границ — запас 2rem в обе стороны, чтобы раскладка не переключалась туда-сюда при медленном изменении окна.
+const COL = 26
+function pickMode(prev) {
+  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+  const w = window.innerWidth / rem
+  const medium = 2 * COL + 3
+  const wide = 3 * COL + 4
+  const hold = prev ? 2 : 0
+  if (w >= wide + (prev === 'wide' ? -hold : hold)) return 'wide'
+  if (w >= medium + (prev === 'narrow' ? hold : -hold)) return 'medium'
+  return 'narrow'
+}
+
+function structure() {
+  const where = (el) => el.parentElement?.id || ''
+  return [document.body.dataset.layout, where(panels.strategies), where(panels.settings), document.body.dataset.journal,
+    [...document.querySelectorAll('.quick-extra')].map((r) => (r.classList.contains('hidden') ? 0 : 1)).join(''), $('quick').classList.contains('hidden')].join('|')
 }
 
 let layoutKey = ''
+let structureKey = ''
 function layout() {
-  flip(doLayout)
+  // Перестройка — с плавным переездом; если раскладка та же, только пересчёт без анимации.
+  const items = animated()
+  const before = new Map(items.map((el) => [el, el.getBoundingClientRect()]))
+  doLayout()
+  const key = structure()
+  if (key === structureKey) return
+  const first = !structureKey
+  structureKey = key
+  if (first || reduceMotion.matches) return
+  for (const el of animated()) {
+    const b = el.getBoundingClientRect()
+    if (!b.width || el.offsetParent === null) continue
+    const a = before.get(el)
+    if (!a || !a.width) {
+      el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+      continue
+    }
+    const dx = a.left - b.left
+    const dy = a.top - b.top
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
+    el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' })
+  }
 }
 function doLayout() {
-  const w = window.innerWidth
-  const mode = w >= 1180 ? 'wide' : w >= 760 ? 'medium' : 'narrow'
-  const prev = document.body.dataset.layout
   const body = document.body
+  const prev = body.dataset.layout
+  const mode = pickMode(prev)
   body.dataset.layout = mode
   const main = $('col-main')
+  // Что было на главном экране до пересчёта — ему не нужен запас.
+  const had = (node, slot) => slot.contains(node)
+  const hadStrategies = had(panels.strategies, $('slot-strategies-main'))
+  const hadSettings = had(panels.settings, $('slot-settings-main'))
+  const hadJournal = body.dataset.journal === 'card'
+  const shownRows = new Set([...document.querySelectorAll('.quick-extra:not(.hidden)')])
+  const SLACK = 16
 
   // Исходное положение.
   place(panels.strategies, mode === 'narrow' ? $('sheet-strategies') : $('col-strategies'))
@@ -93,36 +132,38 @@ function doLayout() {
   $('journal-card').classList.add('hidden')
   place($('log-wrap'), $('journal-inner'))
   body.dataset.journal = ''
+  const extras = [...document.querySelectorAll('.quick-extra')]
+  extras.forEach((r) => r.classList.add('hidden'))
+  $('quick').classList.toggle('hidden', mode === 'wide')
 
-  // Добор в главную колонку.
+  // Добор в главную колонку по важности: стратегии (узкое окно), настройки, строки быстрых настроек, журнал.
   if (mode === 'narrow') {
     place(panels.strategies, $('slot-strategies-main'))
-    if (overflows(main)) place(panels.strategies, $('sheet-strategies'))
+    if (overflows(main, hadStrategies ? 0 : SLACK)) place(panels.strategies, $('sheet-strategies'))
   }
   if (mode !== 'wide') {
     body.dataset.settings = 'inline'
     place(panels.settings, $('slot-settings-main'))
-    if (overflows(main)) {
+    if (overflows(main, hadSettings ? 0 : SLACK)) {
       body.dataset.settings = ''
       place(panels.settings, $('sheet-settings'))
     }
   }
-  // Строки быстрых настроек — пока помещаются.
-  const extras = [...document.querySelectorAll('.quick-extra')]
-  extras.forEach((r) => r.classList.add('hidden'))
-  if (getComputedStyle($('quick')).display !== 'none') {
+  if (!$('quick').classList.contains('hidden') && body.dataset.settings !== 'inline') {
     for (const r of extras) {
       r.classList.remove('hidden')
-      if (overflows(main)) {
-        r.classList.add('hidden')
-        break
-      }
+      // Не поместилась — следующие (ниже) могут оказаться короче: тему заменит «Проверять обновления».
+      if (overflows(main, shownRows.has(r) ? 0 : SLACK)) r.classList.add('hidden')
     }
+    // Ни одна строка не поместилась — пустую карточку не показывать (всё есть в настройках).
+    if (extras.every((r) => r.classList.contains('hidden'))) $('quick').classList.add('hidden')
+  } else {
+    $('quick').classList.add('hidden')
   }
   $('journal-card').classList.remove('hidden')
   place($('log-wrap'), $('journal-card'))
   body.dataset.journal = 'card'
-  if (overflows(main)) {
+  if (overflows(main, hadJournal ? 0 : SLACK)) {
     $('journal-card').classList.add('hidden')
     place($('log-wrap'), $('journal-inner'))
     body.dataset.journal = ''
@@ -132,10 +173,11 @@ function doLayout() {
   if (!$('sheet-strategies').contains(panels.strategies)) closeSheet($('strategy-sheet'), true)
   if (!$('sheet-settings').contains(panels.settings)) closeSheet($('settings-sheet'), true)
   if (mode === 'wide' && prev !== 'wide') setDisclosure('advanced', true)
-  if (body.dataset.journal === 'card') refreshLog()
+  if (body.dataset.journal === 'card' && !hadJournal) refreshLog()
 }
 
-// Раскладку пересчитывает изменение окна и заметная смена содержимого (включение, проверки, Telegram).
+// Раскладку пересчитывает изменение окна (каждый кадр, без задержки: иначе на миг видна старая раскладка
+// в новом размере, и карточки прыгают) и заметная смена содержимого (включение, проверки, Telegram).
 function relayoutIfNeeded(s) {
   const key = [s.settings.enabled, !!s.picking, s.settings.tg_enabled, s.checks.length > 0, conflicts.length].join('|')
   if (key !== layoutKey) {
@@ -143,10 +185,13 @@ function relayoutIfNeeded(s) {
     layout()
   }
 }
-let layoutTimer = null
+let layoutFrame = 0
 window.addEventListener('resize', () => {
-  clearTimeout(layoutTimer)
-  layoutTimer = setTimeout(layout, 60)
+  if (layoutFrame) return
+  layoutFrame = requestAnimationFrame(() => {
+    layoutFrame = 0
+    layout()
+  })
 })
 
 // ---------- Листы ----------
@@ -291,6 +336,17 @@ function applyTheme(look, animate) {
   else swap()
 }
 
+// Короткая причина для плитки (полная — во всплывающей подсказке и в журнале): длинный текст обрезался.
+function shortError(e) {
+  const t = (e || '').toLowerCase()
+  if (/нет ответа|тайм-аут|timed out|timeout/.test(t)) return 'нет ответа'
+  if (/соединени|сброш|оборвал|закрыл|tls|reset/.test(t)) return 'нет связи'
+  if (/ответ \d+ б из/.test(t)) return 'медленно'
+  const http = t.match(/http \d{3}/)
+  if (http) return http[0].toUpperCase()
+  return 'не работает'
+}
+
 function renderChecks(s, on, picking) {
   const byId = Object.fromEntries(s.checks.map((c) => [c.id, c]))
   const show = (on || picking) && s.checks.length
@@ -310,7 +366,7 @@ function renderChecks(s, on, picking) {
           name.append(c.title)
           const info = document.createElement('div')
           info.className = 'check-info'
-          info.textContent = r ? (r.ok ? `${r.ms} мс` : r.error || 'ошибка') : '—'
+          info.textContent = r ? (r.ok ? `${r.ms} мс` : shortError(r.error)) : '—'
           if (r && r.ok) info.title = 'Время ответа через обход'
           if (r && !r.ok) info.title = r.error || ''
           el.append(name, info)

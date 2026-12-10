@@ -16,7 +16,7 @@ use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent}
 use tauri::{AppHandle, Manager};
 
 use crate::checks::CheckResult;
-use crate::{App, ELEVATED};
+use crate::{App, ADMIN, ELEVATED};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -45,7 +45,7 @@ pub fn judge(res: &[CheckResult]) -> (Kind, String) {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-struct View {
+pub struct View {
     look: &'static str,
     kind: Kind,
     status: String,
@@ -53,10 +53,7 @@ struct View {
     elevated: bool,
     enabled: bool,
     strategy: String,
-    selected: Option<String>,
     picking: bool,
-    can_check: bool,
-    checking: bool,
     tg: bool,
     tg_running: bool,
     update: String,
@@ -161,10 +158,7 @@ fn view(app: &AppHandle, st: &App) -> View {
         elevated,
         enabled,
         strategy,
-        selected,
         picking: picking.is_some(),
-        can_check: elevated && enabled && running && picking.is_none(),
-        checking,
         tg,
         tg_running,
         update,
@@ -263,9 +257,10 @@ fn tray_icon(base: &Image<'static>, look: &str, kind: Kind) -> Image<'static> {
 
 // ---------- Значок и меню ----------
 //
-// Меню — своё окно (ui/tray.html) в стиле приложения, а не системное меню Windows: пункты крупнее и по порядку
-// полезности. Открывается щелчком по значку (левым или правым), двойной щелчок — окно приложения. Закрывается,
-// когда теряет фокус; через минуту после закрытия выгружается (WebView2 не держится в памяти).
+// Меню — своё окно (ui/tray.html) в цветах приложения, но устроено как обычное меню Windows: состояние, галочки
+// обхода и прокси Telegram, «Открыть», обновление, «Выход»; остальное — в окне приложения. Как в 1.0: левый щелчок
+// по значку — окно приложения, правый — меню у курсора. Меню закрывается, когда теряет фокус; через минуту после
+// закрытия выгружается (WebView2 не держится в памяти).
 
 pub fn build(app: &AppHandle, _st: &Arc<App>) -> tauri::Result<()> {
     let base = Image::from_app_icon_resource(crate::system::small_icon_size())
@@ -277,10 +272,10 @@ pub fn build(app: &AppHandle, _st: &Arc<App>) -> tauri::Result<()> {
     }
     builder
         .on_tray_icon_event(|tray, e| match e {
-            TrayIconEvent::Click { button: MouseButton::Left | MouseButton::Right, button_state: MouseButtonState::Up, rect, .. } => {
-                toggle_popup(tray.app_handle(), rect)
+            TrayIconEvent::Click { button: MouseButton::Right, button_state: MouseButtonState::Up, position, .. } => {
+                toggle_popup(tray.app_handle(), position.x, position.y)
             }
-            TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } => {
+            TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } => {
                 hide_popup(tray.app_handle());
                 crate::show_window(tray.app_handle());
             }
@@ -292,19 +287,17 @@ pub fn build(app: &AppHandle, _st: &Arc<App>) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Где значок в трее (физические пиксели): меню встаёт рядом с ним.
-static ANCHOR: Mutex<Option<(f64, f64, f64, f64)>> = Mutex::new(None);
+/// Где щёлкнули (физические пиксели): меню встаёт углом к курсору, как обычное меню Windows.
+static ANCHOR: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 /// Меню должно быть на экране (окно показывается после того, как страница сообщит свою высоту).
 static OPEN: AtomicBool = AtomicBool::new(false);
 static CREATING: AtomicBool = AtomicBool::new(false);
 static POPUP_GEN: AtomicU64 = AtomicU64::new(0);
 static HIDDEN_AT: Mutex<Option<Instant>> = Mutex::new(None);
-const POPUP_WIDTH: f64 = 340.0;
+const POPUP_WIDTH: f64 = 280.0;
 
-fn toggle_popup(app: &AppHandle, rect: tauri::Rect) {
-    let pos = rect.position.to_physical::<f64>(1.0);
-    let size = rect.size.to_physical::<f64>(1.0);
-    *ANCHOR.lock().unwrap() = Some((pos.x, pos.y, size.width, size.height));
+fn toggle_popup(app: &AppHandle, x: f64, y: f64) {
+    *ANCHOR.lock().unwrap() = Some((x, y));
     if let Some(w) = app.get_webview_window("tray") {
         if w.is_visible().unwrap_or(false) {
             return hide_popup(app);
@@ -347,8 +340,8 @@ fn create_popup(app: &AppHandle) -> tauri::Result<()> {
     // Та же папка данных WebView2, что у окна: иначе два окна не уживутся в одном процессе WebView2.
     tauri::WebviewWindowBuilder::new(app, "tray", tauri::WebviewUrl::App("tray.html".into()))
         .title("Tube DPI")
-        .data_directory(crate::system::webview_dir(ELEVATED.load(Ordering::Relaxed)))
-        .inner_size(POPUP_WIDTH, 480.0)
+        .data_directory(crate::system::webview_dir(ADMIN.load(Ordering::Relaxed)))
+        .inner_size(POPUP_WIDTH, 240.0)
         .decorations(false)
         .resizable(false)
         .skip_taskbar(true)
@@ -362,23 +355,24 @@ fn create_popup(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-/// Размер по содержимому и место у значка: над панелью задач (или под ней, если панель сверху), в пределах экрана.
+/// Размер по содержимому и место как у меню Windows: угол у курсора, меню над курсором (у панели задач внизу)
+/// или под ним (панель сверху), левее курсора, если справа не помещается; всё — в пределах рабочей области.
 fn place(w: &tauri::WebviewWindow, height: Option<f64>) {
-    let Some((ax, ay, aw, ah)) = *ANCHOR.lock().unwrap() else { return };
-    let monitor = w.app_handle().monitor_from_point(ax + aw / 2.0, ay + ah / 2.0).ok().flatten().or_else(|| w.primary_monitor().ok().flatten());
+    let Some((ax, ay)) = *ANCHOR.lock().unwrap() else { return };
+    let monitor = w.app_handle().monitor_from_point(ax, ay).ok().flatten().or_else(|| w.primary_monitor().ok().flatten());
     let Some(m) = monitor else { return };
     let s = m.scale_factor();
     let area = m.work_area();
     let (wx, wy, ww, wh) = (area.position.x as f64, area.position.y as f64, area.size.width as f64, area.size.height as f64);
-    let logical_h = height.unwrap_or_else(|| w.inner_size().map(|p| p.height as f64 / s).unwrap_or(480.0));
-    let margin = 10.0 * s;
+    let logical_h = height.unwrap_or_else(|| w.inner_size().map(|p| p.height as f64 / s).unwrap_or(240.0));
     let pw = POPUP_WIDTH * s;
-    let ph = (logical_h * s).min(wh - 2.0 * margin);
+    let ph = (logical_h * s).min(wh);
     let _ = w.set_size(tauri::PhysicalSize::new(pw.round() as u32, ph.round() as u32));
-    let x = (ax + aw / 2.0 - pw / 2.0).clamp(wx + margin, (wx + ww - pw - margin).max(wx + margin));
-    let below_middle = ay + ah / 2.0 > wy + wh / 2.0;
-    let y = if below_middle { (ay - ph - margin).min(wy + wh - ph - margin) } else { (ay + ah + margin).max(wy + margin) };
-    let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.max(wy).round() as i32));
+    let x = if ax + pw <= wx + ww { ax } else { ax - pw };
+    let y = if ay > wy + wh / 2.0 { ay - ph } else { ay };
+    let x = x.clamp(wx, (wx + ww - pw).max(wx));
+    let y = y.clamp(wy, (wy + wh - ph).max(wy));
+    let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
 }
 
 pub fn hide_popup(app: &AppHandle) {
@@ -402,30 +396,15 @@ pub fn hide_popup(app: &AppHandle) {
     });
 }
 
-#[derive(Serialize)]
-pub struct TrayStrategy {
-    id: String,
-    title: String,
-}
-
-#[derive(Serialize)]
-pub struct TrayViewDto {
-    #[serde(flatten)]
-    view: View,
-    strategies: Vec<TrayStrategy>,
-}
-
 #[tauri::command]
-pub fn tray_view(app: AppHandle) -> TrayViewDto {
+pub fn tray_view(app: AppHandle) -> View {
     let st = app.state::<Arc<App>>();
-    let view = view(&app, &st);
-    let strategies = st.strategies.iter().map(|s| TrayStrategy { id: s.id.clone(), title: s.title.clone() }).collect();
-    TrayViewDto { view, strategies }
+    view(&app, &st)
 }
 
 #[tauri::command]
 pub fn tray_fit(window: tauri::WebviewWindow, height: f64) {
-    if window.label() != "tray" || !(100.0..4000.0).contains(&height) {
+    if window.label() != "tray" || !(60.0..4000.0).contains(&height) {
         return;
     }
     place(&window, Some(height));

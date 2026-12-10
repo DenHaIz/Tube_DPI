@@ -114,38 +114,78 @@ pub fn enable_tcp_timestamps() {
     }
 }
 
-const TASK: &str = "Tube DPI";
-
-pub fn autostart_enabled() -> bool {
-    ok("schtasks", &["/Query", "/TN", TASK])
+/// Удалить задачу планировщика; true — она была (автозапуск до 1.1).
+pub fn delete_task(name: &str) -> bool {
+    ok("schtasks", &["/Query", "/TN", name]) && ok("schtasks", &["/Delete", "/TN", name, "/F"])
 }
 
-/// Задача планировщика при входе в систему с наивысшими правами — без окна UAC при каждом старте.
-pub fn set_autostart(on: bool, exe: &Path) -> anyhow::Result<()> {
-    if !on {
-        ok("schtasks", &["/Delete", "/TN", TASK, "/F"]);
-        return Ok(());
+/// Списки сайтов пользователя (lists\*-user.txt) в папке программы: правка без прав администратора
+/// (это только имена сайтов и адреса для winws2, не аргументы и не код).
+pub fn allow_users_edit(lists: &Path) {
+    for name in ["list-general-user.txt", "list-exclude-user.txt", "ipset-exclude-user.txt"] {
+        let file = lists.join(name);
+        if file.is_file() {
+            // *S-1-5-32-545 — группа «Пользователи» на любом языке Windows.
+            ok("icacls", &[&file.display().to_string(), "/grant", "*S-1-5-32-545:M"]);
+        }
     }
-    let tr = format!("\"{}\" --minimized", exe.display());
-    if !ok("schtasks", &["/Create", "/TN", TASK, "/TR", &tr, "/SC", "ONLOGON", "/RL", "HIGHEST", "/F"]) {
-        anyhow::bail!("не удалось создать задачу планировщика");
-    }
-    // Ноутбук от батареи: по умолчанию задача не стартует и останавливается — убираем это.
-    let ps = format!(
-        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit 0; \
-         Set-ScheduledTask -TaskName '{TASK}' -Settings $s | Out-Null"
-    );
-    ok("powershell", &["-NoProfile", "-NonInteractive", "-Command", &ps]);
-    Ok(())
 }
 
-/// Открыть ссылку (https://, tg://) программой по умолчанию. Через explorer.exe: он передаёт ссылку
-/// оболочке пользователя, и браузер или Telegram запускаются с обычными правами, а не администратора,
-/// как Tube DPI. Не вышло — запасной путь через rundll32.
+/// Открыть ссылку (https://, tg://) программой по умолчанию с обычными правами, а не администратора, как
+/// Tube DPI. Ссылка кладётся в ярлык `.url` в профиле пользователя за компьютером, и его открывает explorer.exe:
+/// запуск передаётся уже работающей оболочке пользователя. Саму ссылку explorer.exe не понимает: tg://proxy?…
+/// он открывал как папку (в 1.0.4 «Подключить Telegram» показывала проводник). Не вышло — запасной путь
+/// через rundll32 (программа может запуститься с правами администратора).
 pub fn open(target: &str) {
-    if Command::new(sys_exe("explorer.exe")).arg(target).spawn().is_err() {
-        let _ = Command::new(sys_exe("rundll32")).args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
+    let allowed = target.starts_with("https://") || target.starts_with("tg://");
+    if !allowed || target.chars().any(|c| c.is_control()) {
+        return;
     }
+    if let Some(file) = url_file(target) {
+        if Command::new(sys_exe("explorer.exe")).arg(&file).spawn().is_ok() {
+            return;
+        }
+    }
+    let _ = Command::new(sys_exe("rundll32")).args(["url.dll,FileProtocolHandler", target]).creation_flags(CREATE_NO_WINDOW).spawn();
+}
+
+/// Ярлык ссылки в папке, которую может прочитать пользователь за компьютером (на ПК в домене приложение работает
+/// от имени другой учётки администратора, и её временная папка ему недоступна). Папка — в профиле пользователя,
+/// а пишет туда процесс администратора: подложенная ссылка на другую папку (junction) направила бы запись и
+/// удаление старых ярлыков куда угодно, поэтому папки-ссылки не принимаются, а файл создаётся только новым.
+fn url_file(target: &str) -> Option<std::path::PathBuf> {
+    use rand::RngCore;
+    let local = desktop_user_profile()
+        .map(|p| p.join("AppData").join("Local"))
+        .filter(|p| p.is_dir())
+        .or_else(|| std::env::var("LOCALAPPDATA").ok().map(std::path::PathBuf::from))?;
+    let app = local.join("Tube DPI");
+    let dir = app.join("links");
+    std::fs::create_dir_all(&dir).ok()?;
+    if is_reparse(&local) || is_reparse(&app) || is_reparse(&dir) {
+        return None;
+    }
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(e.path()) else { continue };
+            let old = meta.modified().ok().and_then(|t| t.elapsed().ok()).is_some_and(|d| d.as_secs() > 60);
+            if meta.is_file() && old && e.path().extension().is_some_and(|x| x == "url") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let file = dir.join(format!("open-{:016x}.url", rand::thread_rng().next_u64()));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&file).ok()?;
+    use std::io::Write;
+    f.write_all(format!("[InternetShortcut]\r\nURL={target}\r\n").as_bytes()).ok()?;
+    Some(file)
+}
+
+/// Папка или файл — точка повторной обработки (символьная ссылка, junction).
+fn is_reparse(p: &Path) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    std::fs::symlink_metadata(p).map(|m| m.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0).unwrap_or(true)
 }
 
 /// Программа лежит в Program Files (писать туда могут только администраторы).
@@ -247,9 +287,9 @@ fn desktop_user_profile() -> Option<std::path::PathBuf> {
     reg_string(HKEY_LOCAL_MACHINE_ROOT, &key, "ProfileImagePath").map(std::path::PathBuf::from).filter(|p| p.is_dir())
 }
 
-const HKEY_LOCAL_MACHINE_ROOT: isize = 0x8000_0002u32 as i32 as isize;
+pub const HKEY_LOCAL_MACHINE_ROOT: isize = 0x8000_0002u32 as i32 as isize;
 
-fn reg_string(root: isize, key: &str, value: &str) -> Option<String> {
+pub fn reg_string(root: isize, key: &str, value: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (k, v) = (wide(key), wide(value));
@@ -274,6 +314,100 @@ pub fn remove_old_webview_dir() {
     }
 }
 
+/// Данные WebView2 версий до 1.1, работавших с правами администратора (WebView2-admin), — программа теперь
+/// работает без прав, и эта папка больше не используется.
+pub fn remove_admin_webview_dir() {
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        let dir = std::path::PathBuf::from(local).join("Tube DPI").join("WebView2-admin");
+        if dir.is_dir() && !is_reparse(&dir) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+/// Профили пользователей этого ПК (папки из HKLM\…\ProfileList, кроме системных).
+fn user_profiles() -> Vec<std::path::PathBuf> {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegEnumKeyExW, RegOpenKeyExW, HKEY, KEY_READ};
+    let key: Vec<u16> = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList".encode_utf16().chain(std::iter::once(0)).collect();
+    let mut out = Vec::new();
+    unsafe {
+        let mut h: HKEY = std::ptr::null_mut();
+        if RegOpenKeyExW(HKEY_LOCAL_MACHINE_ROOT as HKEY, key.as_ptr(), 0, KEY_READ, &mut h) != 0 {
+            return out;
+        }
+        let mut i = 0;
+        loop {
+            let mut name = [0u16; 256];
+            let mut len = name.len() as u32;
+            if RegEnumKeyExW(h, i, name.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) != 0 {
+                break;
+            }
+            i += 1;
+            let sid = String::from_utf16_lossy(&name[..len as usize]);
+            // Пользователи — S-1-5-21-…; системные учётки (S-1-5-18/19/20) пропускаются.
+            if !sid.starts_with("S-1-5-21-") {
+                continue;
+            }
+            let k = format!(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\{sid}");
+            if let Some(p) = reg_string(HKEY_LOCAL_MACHINE_ROOT, &k, "ProfileImagePath") {
+                let p = std::path::PathBuf::from(p);
+                if p.is_dir() {
+                    out.push(p);
+                }
+            }
+        }
+        RegCloseKey(h);
+    }
+    out
+}
+
+/// Удаление программы (`--uninstall-service --purge`): кэш WebView2 и ярлыки ссылок у всех пользователей,
+/// с `--settings` (галочка «удалить данные» в окне удаления) — ещё настройки и журнал. Папки-ссылки
+/// (junction) не проходятся: remove_dir_all удаляет саму ссылку, а не то, на что она указывает.
+pub fn remove_user_data(settings: bool) {
+    for home in user_profiles() {
+        let local = home.join("AppData").join("Local");
+        for dir in [local.join("Tube DPI"), local.join("com.tube.dpi.desktop")] {
+            if dir.exists() && !is_reparse(&local) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+        if settings {
+            let roaming = home.join("AppData").join("Roaming");
+            let dir = roaming.join("com.tube.dpi.desktop");
+            if dir.exists() && !is_reparse(&roaming) {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+    // Запасная папка WebView2 во временной папке системы (если профиль был недоступен).
+    if let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) {
+        for e in entries.flatten() {
+            if e.file_name().to_string_lossy().starts_with("TubeDPI-WebView2-") {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+pub fn reg_set_string(root: isize, key: &str, value: &str, data: &str) -> anyhow::Result<()> {
+    use windows_sys::Win32::System::Registry::{RegSetKeyValueW, HKEY, REG_SZ};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (k, v, d) = (wide(key), wide(value), wide(data));
+    let r = unsafe { RegSetKeyValueW(root as HKEY, k.as_ptr(), v.as_ptr(), REG_SZ, d.as_ptr() as *const _, (d.len() * 2) as u32) };
+    if r != 0 {
+        anyhow::bail!("реестр: ошибка {r}");
+    }
+    Ok(())
+}
+
+pub fn reg_delete_value(root: isize, key: &str, value: &str) {
+    use windows_sys::Win32::System::Registry::{RegDeleteKeyValueW, HKEY};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (k, v) = (wide(key), wide(value));
+    unsafe { RegDeleteKeyValueW(root as HKEY, k.as_ptr(), v.as_ptr()) };
+}
+
 fn reg_dword(root: isize, key: &str, value: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_DWORD};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
@@ -293,10 +427,8 @@ fn desktop_user_sid() -> Option<String> {
 }
 
 unsafe fn shell_sid() -> Option<String> {
-    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
-    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
-    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
-    use windows_sys::Win32::System::Threading::{OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
     use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
 
     let hwnd = GetShellWindow();
@@ -309,10 +441,19 @@ unsafe fn shell_sid() -> Option<String> {
     if process.is_null() {
         return None;
     }
-    let mut token: HANDLE = std::ptr::null_mut();
-    let opened = OpenProcessToken(process, TOKEN_QUERY, &mut token) != 0;
+    let sid = process_sid(process);
     CloseHandle(process);
-    if !opened {
+    sid
+}
+
+/// SID пользователя, от имени которого работает процесс.
+unsafe fn process_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Option<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree, HANDLE};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
+    let mut token: HANDLE = std::ptr::null_mut();
+    if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
         return None;
     }
     let mut buf = vec![0u64; 64];
@@ -357,6 +498,54 @@ pub fn is_elevated() -> bool {
         );
         CloseHandle(token);
         ok != 0 && elev.TokenIsElevated != 0
+    }
+}
+
+/// Окно, через которое плагин single-instance принимает запуск второй копии (имена — как в плагине 2.x).
+fn instance_window(id: &str) -> Option<windows_sys::Win32::Foundation::HWND> {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+    let wide = |s: String| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (class, name) = (wide(format!("{id}-sic")), wide(format!("{id}-siw")));
+    let hwnd = unsafe { FindWindowW(class.as_ptr(), name.as_ptr()) };
+    (!hwnd.is_null()).then_some(hwnd)
+}
+
+/// Программа уже работает (в трее, с правами администратора — в том числе от имени другой учётки на ПК в
+/// домене): попросить её показать окно и не запускать вторую копию. Без этого копия без прав сначала
+/// просила права в окне UAC (на ПК в домене — пароль администратора) и только потом показывала окно.
+pub fn show_running_instance(id: &str) -> bool {
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, GetWindowThreadProcessId, SendMessageTimeoutW, SMTO_NORMAL, WM_COPYDATA};
+    let Some(hwnd) = instance_window(id) else { return false };
+    let mut data = std::env::current_dir().unwrap_or_default().to_string_lossy().into_owned();
+    for arg in std::env::args_os() {
+        data.push('\0');
+        data.push_str(&arg.to_string_lossy());
+    }
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid != 0 {
+            AllowSetForegroundWindow(pid);
+        }
+        // 1543 — данные через NUL, как у плагина.
+        let cds = COPYDATASTRUCT { dwData: 1543, cbData: data.len() as u32, lpData: data.as_ptr() as *mut _ };
+        let mut result = 0usize;
+        SendMessageTimeoutW(hwnd, WM_COPYDATA, 0, &cds as *const _ as isize, SMTO_NORMAL, 3000, &mut result) != 0
+    }
+}
+
+/// Копия с правами администратора принимает сообщение о повторном запуске и от копии без прав: иначе Windows
+/// (UIPI) отбрасывает WM_COPYDATA от процесса с меньшими правами. Окно — только своего процесса.
+pub fn accept_instance_messages(id: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ChangeWindowMessageFilterEx, GetWindowThreadProcessId, MSGFLT_ALLOW, WM_COPYDATA};
+    let Some(hwnd) = instance_window(id) else { return };
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        if pid == std::process::id() {
+            ChangeWindowMessageFilterEx(hwnd, WM_COPYDATA, MSGFLT_ALLOW, std::ptr::null_mut());
+        }
     }
 }
 
@@ -437,7 +626,7 @@ fn process_path(pid: u32) -> Option<String> {
 
 /// Завершает процессы, запущенные из папки программы (TubeDPI.exe, engine\bin\winws2.exe), кроме папки
 /// `except` (там сам помощник). Чужие winws2 из других папок не трогаются. Возвращает, сколько завершено.
-pub fn kill_in_dir(dir: &Path, except: &Path) -> usize {
+pub fn kill_in_dir(dir: &Path, except: &Path) -> (usize, Vec<u32>) {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -445,14 +634,14 @@ pub fn kill_in_dir(dir: &Path, except: &Path) -> usize {
     let norm = |p: &Path| p.to_string_lossy().to_lowercase().trim_start_matches(r"\\?\").to_string().trim_end_matches('\\').to_string() + "\\";
     let (dir, except) = (norm(dir), norm(except));
     if dir.len() < 4 {
-        return 0;
+        return (0, Vec::new());
     }
     let me = std::process::id();
     let mut pids = Vec::new();
     unsafe {
         let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if snap == INVALID_HANDLE_VALUE {
-            return 0;
+            return (0, Vec::new());
         }
         let mut e: PROCESSENTRY32W = std::mem::zeroed();
         e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
@@ -464,17 +653,100 @@ pub fn kill_in_dir(dir: &Path, except: &Path) -> usize {
         CloseHandle(snap);
     }
     let mut n = 0;
+    let mut sessions = Vec::new();
     for pid in pids.into_iter().filter(|p| *p != me && *p > 4) {
         let Some(path) = process_path(pid) else { continue };
         let path = path.to_lowercase();
         let path = path.trim_start_matches(r"\\?\");
         if path.starts_with(&dir) && !path.starts_with(&except) {
+            if path.ends_with(r"\tubedpi.exe") {
+                let mut session = 0u32;
+                if unsafe { windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId(pid, &mut session) } != 0 && session != 0 && !sessions.contains(&session) {
+                    sessions.push(session);
+                }
+            }
             kill_process(pid);
             wait_process(pid, 3_000);
             n += 1;
         }
     }
-    n
+    (n, sessions)
+}
+
+/// Запустить программу в сеансе пользователя от его имени (без прав администратора) — из службы или
+/// помощника обновления, которые работают от имени системы.
+pub fn launch_in_session(session: u32, exe: &Path, args: &str) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+    use windows_sys::Win32::System::RemoteDesktop::WTSQueryUserToken;
+    use windows_sys::Win32::System::Threading::{CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_INFORMATION, STARTUPINFOW};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    unsafe {
+        let mut token: HANDLE = std::ptr::null_mut();
+        if WTSQueryUserToken(session, &mut token) == 0 {
+            return false;
+        }
+        let mut env: *mut std::ffi::c_void = std::ptr::null_mut();
+        let has_env = CreateEnvironmentBlock(&mut env, token, 0) != 0;
+        let exe_s = exe.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+        let app = wide(&exe_s);
+        let mut cmd = wide(&format!("\"{exe_s}\" {args}"));
+        let dir = exe.parent().map(|d| wide(d.to_string_lossy().trim_start_matches(r"\\?\"))).unwrap_or_else(|| wide("C:\\"));
+        let mut desktop = wide("winsta0\\default");
+        let mut si: STARTUPINFOW = std::mem::zeroed();
+        si.cb = std::mem::size_of::<STARTUPINFOW>() as u32;
+        si.lpDesktop = desktop.as_mut_ptr();
+        let mut pi: PROCESS_INFORMATION = std::mem::zeroed();
+        let ok = CreateProcessAsUserW(
+            token,
+            app.as_ptr(),
+            cmd.as_mut_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            if has_env { CREATE_UNICODE_ENVIRONMENT } else { 0 },
+            if has_env { env } else { std::ptr::null() },
+            dir.as_ptr(),
+            &si,
+            &mut pi,
+        ) != 0;
+        if has_env {
+            DestroyEnvironmentBlock(env);
+        }
+        if ok {
+            CloseHandle(pi.hProcess);
+            CloseHandle(pi.hThread);
+        }
+        CloseHandle(token);
+        ok
+    }
+}
+
+/// Запустить себя с правами администратора (окно UAC) и дождаться конца: установка службы при первом запуске.
+pub fn run_elevated_wait(args: &str) -> bool {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&exe.display().to_string()), wide(args));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = 0;
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return false;
+        }
+        WaitForSingleObject(info.hProcess, 120_000);
+        let mut code = 1u32;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        code == 0
+    }
 }
 
 /// Выгрузить драйвер WinDivert, чтобы установщик мог заменить WinDivert64.sys (занят, пока драйвер загружен).

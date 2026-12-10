@@ -7,45 +7,29 @@
   <link rel="stylesheet" href="style.css" />
   <link rel="stylesheet" href="tray.css" />
 </head>
-<!-- Меню трея: своё окно в стиле приложения (крупные пункты), по порядку полезности:
-     состояние → переключатели → проверить/подобрать → стратегия → окно, обновление, выход. -->
+<!-- Меню трея: цвета приложения, устройство — как у обычного меню Windows: состояние, галочки обхода и прокси,
+     «Открыть», обновление, «Выход». Всё остальное — в окне приложения. -->
 <body class="tray">
-  <div class="tray-card" id="card">
-    <header class="tray-head">
+  <div class="menu" id="card" role="menu" aria-label="Tube DPI">
+    <div class="menu-head">
       <svg class="brand-mark" viewBox="10 8 88 92" aria-hidden="true">
         <path class="logo-outline" d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z" stroke-width="14" stroke-linejoin="round"/>
         <path class="logo-fill" d="M54 16 L84 27 Q87 28 87 31 L87 50 Q87 77 54 92 Q21 77 21 50 L21 31 Q21 28 24 27 Z"/>
         <g class="logo-globe" fill="none" stroke-width="6" stroke-linecap="round"><circle cx="54" cy="51" r="18"/><ellipse cx="54" cy="51" rx="7.5" ry="18"/><path d="M36.5 51 H71.5"/></g>
       </svg>
-      <div class="tray-title">
-        <div class="brand">Tube DPI</div>
-        <div class="main-status" id="status"><span class="dot">●</span><span id="status-text">…</span></div>
+      <div class="menu-head-text">
+        <div class="menu-title">Tube DPI</div>
+        <div class="menu-status" id="status"><span class="dot"></span><span id="status-text">…</span></div>
       </div>
-    </header>
-
-    <button class="tray-row" id="bypass" role="switch">
-      <span class="tray-row-text"><b>YouTube и Discord</b><small id="bypass-sub">Обход</small></span>
-      <span class="switch switch-lg" aria-hidden="true"><span class="switch-knob"></span></span>
-    </button>
-    <button class="tray-row tg" id="tg" role="switch">
-      <span class="tray-row-text"><b>Telegram</b><small id="tg-sub">Прокси</small></span>
-      <span class="switch switch-lg" aria-hidden="true"><span class="switch-knob"></span></span>
-    </button>
-    <button class="btn btn-tg" id="tg-connect">Подключить Telegram</button>
-
-    <div class="tray-actions">
-      <button class="btn" id="check">Проверить</button>
-      <button class="btn" id="pick">Подобрать</button>
     </div>
-
-    <button class="btn tray-strategy" id="strategy-toggle"><span>Стратегия:</span><b id="strategy-name">—</b><span class="chev" id="strategy-chev">›</span></button>
-    <div class="collapse" id="strategy-wrap"><div class="inner"><div class="tray-list" id="strategy-list"></div></div></div>
-
-    <div class="tray-foot">
-      <button class="btn btn-primary" id="open">Открыть Tube DPI</button>
-      <button class="btn" id="update" hidden></button>
-      <button class="btn btn-ghost tray-quit" id="quit">Выход</button>
-    </div>
+    <div class="sep"></div>
+    <button class="item" id="bypass" role="menuitemcheckbox"><span class="mark"></span><span class="label">YouTube и Discord</span><span class="hint" id="bypass-hint"></span></button>
+    <button class="item" id="tg" role="menuitemcheckbox"><span class="mark"></span><span class="label">Прокси для Telegram</span><span class="hint" id="tg-hint"></span></button>
+    <div class="sep"></div>
+    <button class="item" id="open" role="menuitem"><span class="mark"></span><span class="label">Открыть Tube DPI</span></button>
+    <button class="item accent" id="update" role="menuitem" hidden><span class="mark"></span><span class="label" id="update-text"></span></button>
+    <div class="sep"></div>
+    <button class="item" id="quit" role="menuitem"><span class="mark"></span><span class="label">Выход</span></button>
   </div>
   <script src="tray.js"></script>
 </body>
