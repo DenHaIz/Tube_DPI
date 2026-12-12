@@ -104,6 +104,104 @@ pub fn stop_conflicts(own_pid: Option<u32>) {
     }
 }
 
+/// Имена всех процессов (в нижнем регистре). Список виден и без прав администратора; занимает миллисекунды.
+fn process_names() -> Vec<String> {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+    };
+    let mut out = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut e: PROCESSENTRY32W = std::mem::zeroed();
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut more = Process32FirstW(snap, &mut e) != 0;
+        while more {
+            let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
+            out.push(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
+            more = Process32NextW(snap, &mut e) != 0;
+        }
+        CloseHandle(snap);
+    }
+    out
+}
+
+/// Античиты игр. Пока игра с ними запущена, драйвер WinDivert заново не открывается (проверено с Rust и
+/// Easy Anti-Cheat: «error opening filter: The object is referenced by other objects…» до закрытия игры),
+/// а уже работающий winws2 продолжает работать. Поэтому во время игры движок не перезапускается.
+const ANTICHEATS: &[(&str, &str)] = &[
+    ("easyanticheat.exe", "Easy Anti-Cheat"),
+    ("easyanticheat_eos.exe", "Easy Anti-Cheat"),
+    ("beservice.exe", "BattlEye"),
+    ("beservice_x64.exe", "BattlEye"),
+    ("eaanticheat.gameservice.exe", "EA Anti-Cheat"),
+    ("faceitservice.exe", "FACEIT"),
+    ("faceit.exe", "FACEIT"),
+    ("sguard64.exe", "ACE"),
+    ("pnkbstra.exe", "PunkBuster"),
+    ("gamemon64.des", "GameGuard"),
+    ("xxd-0.xem", "XIGNCODE"),
+];
+
+/// Запущенный античит игры (название для окна), если есть.
+pub fn anticheat() -> Option<&'static str> {
+    let names = process_names();
+    ANTICHEATS.iter().find(|(exe, _)| names.iter().any(|n| n == exe)).map(|(_, title)| *title)
+}
+
+/// Интернет идёт через VPN: адаптер маршрута по умолчанию — туннель (WireGuard, OpenVPN, Amnezia, WARP,
+/// NetBird…). Тогда обход не нужен, а проверки показывают работу VPN, а не стратегий. Возвращает имя адаптера.
+pub fn vpn_route() -> Option<String> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GetBestInterface, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER, GAA_FLAG_SKIP_MULTICAST,
+        GAA_FLAG_SKIP_UNICAST, IF_TYPE_PPP, IF_TYPE_PROP_VIRTUAL, IF_TYPE_TUNNEL, IP_ADAPTER_ADDRESSES_LH,
+    };
+    let mut index = 0u32;
+    // 8.8.8.8 в порядке байтов сети.
+    if unsafe { GetBestInterface(u32::from_ne_bytes([8, 8, 8, 8]), &mut index) } != 0 {
+        return None;
+    }
+    let flags = GAA_FLAG_SKIP_UNICAST | GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size = 16 * 1024u32;
+    let mut buf: Vec<u64> = Vec::new();
+    for _ in 0..3 {
+        buf = vec![0u64; size as usize / 8 + 1];
+        let r = unsafe { GetAdaptersAddresses(2, flags, std::ptr::null(), buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH, &mut size) };
+        if r == 0 {
+            break;
+        }
+        if r != 111 {
+            return None; // не ERROR_BUFFER_OVERFLOW
+        }
+    }
+    let wide = |p: *const u16| -> String {
+        if p.is_null() {
+            return String::new();
+        }
+        let len = (0..512).take_while(|i| unsafe { *p.add(*i) } != 0).count();
+        String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(p, len) })
+    };
+    let mut a = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+    while !a.is_null() {
+        let ad = unsafe { &*a };
+        if unsafe { ad.Anonymous1.Anonymous.IfIndex } == index {
+            let name = wide(ad.FriendlyName);
+            let text = format!("{} {}", name, wide(ad.Description)).to_lowercase();
+            const WORDS: &[&str] = &[
+                "vpn", "wireguard", "wintun", "tap-windows", "openvpn", "amnezia", "warp", "netbird", "outline", "hiddify",
+                "v2ray", "sing-box", "singbox", "nekobox", "clash", "zerotier", "tailscale", "proton", "nord",
+            ];
+            let tunnel = matches!(ad.IfType, IF_TYPE_PROP_VIRTUAL | IF_TYPE_TUNNEL | IF_TYPE_PPP);
+            return (tunnel || WORDS.iter().any(|w| text.contains(w))).then(|| if name.is_empty() { "VPN".into() } else { name });
+        }
+        a = ad.Next;
+    }
+    None
+}
+
 /// Отметки времени TCP нужны части стратегий (service.bat включает их так же).
 pub fn enable_tcp_timestamps() {
     if let Some(s) = run("netsh", &["interface", "tcp", "show", "global"]) {
@@ -849,4 +947,15 @@ pub fn reset_connections(video_host: Option<&str>) -> usize {
         }
     }
     n
+}
+
+#[cfg(test)]
+mod tests {
+    /// Живая проверка на этом ПК: cargo test --lib route_and_games -- --ignored --nocapture
+    #[test]
+    #[ignore]
+    fn route_and_games() {
+        println!("vpn={:?} anticheat={:?}", super::vpn_route(), super::anticheat());
+        assert!(super::process_names().iter().any(|n| n == "explorer.exe" || n == "svchost.exe"));
+    }
 }

@@ -255,11 +255,13 @@ let bannersKey = ''
 function renderBanners() {
   if (!state) return
   showNotice(state.notice)
-  const key = [state.engine_ok, conflicts.length].join('|')
+  const key = [state.engine_ok, conflicts.length, state.game, state.vpn].join('|')
   if (key === bannersKey) return
   bannersKey = key
   const items = []
   if (!state.engine_ok) items.push(banner('Не найден движок — переустановите Tube DPI', 'danger'))
+  if (state.vpn) items.push(banner(`Интернет идёт через VPN (${state.vpn}) — обход сейчас не нужен, проверки на паузе`, 'soft warning'))
+  if (state.game) items.push(banner(`Игра с античитом (${state.game}): обход работает, стратегия не меняется до закрытия игры`, 'soft'))
   if (conflicts.length) {
     items.push(
       banner('Работает другая программа обхода: ' + conflicts.map((c) => c.name).join(', '), 'warning', {

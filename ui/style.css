@@ -322,6 +322,8 @@ body.idle *, body.idle *::after { animation-play-state: paused !important; }
 .banner.warning { background: var(--warning-soft); color: var(--warning-text); }
 .banner.danger { background: var(--danger-soft); color: var(--danger-text); }
 .banner-text { flex: 1; }
+/* Тихие плашки состояния (VPN, игра с античитом): мельче и спокойнее предупреждений. */
+.banner.soft { padding: 0.5rem 0.85rem; font-size: 0.9em; font-weight: 500; }
 
 /* Сообщения поверх окна: не сдвигают раскладку, исчезают сами (app.js, showNotice). */
 .notices {

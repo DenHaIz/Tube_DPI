@@ -93,6 +93,8 @@ pub struct Engine {
     pub log: Log,
     /// Движок в службе (программа без прав): запуск и состояние — через канал.
     remote: Option<Remote>,
+    /// Аргументы работающего winws2: тот же запуск ещё раз — без перезапуска.
+    args: Vec<String>,
 }
 
 #[derive(Default)]
@@ -122,12 +124,12 @@ impl Engine {
             }
             job
         };
-        Self { child: None, job, strategy: None, generation: 0, log, remote: None }
+        Self { child: None, job, strategy: None, generation: 0, log, remote: None, args: Vec::new() }
     }
 
     /// Движок в службе: состояние берётся у неё (если она уже запустила стратегию — продолжить с ней).
     pub fn new_remote(log: Log) -> Self {
-        let mut e = Self { child: None, job: std::ptr::null_mut(), strategy: None, generation: 0, log, remote: Some(Remote { seq: u64::MAX, last: None }) };
+        let mut e = Self { child: None, job: std::ptr::null_mut(), strategy: None, generation: 0, log, remote: Some(Remote { seq: u64::MAX, last: None }), args: Vec::new() };
         if let Some(st) = e.remote_status(true) {
             e.strategy = st.strategy.filter(|_| st.running);
         }
@@ -150,7 +152,14 @@ impl Engine {
 
     pub fn start_local(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options) -> anyhow::Result<()> {
         let args = crate::strategies::build_args(paths, id, opts)?;
-        self.spawn(&paths.bin, &args, id)
+        // Уже работает ровно это — не перезапускать: пока открыта игра с античитом (Easy Anti-Cheat и др.),
+        // WinDivert заново не открывается, и перезапуск выключил бы обход до конца игры.
+        if self.args == args && self.strategy.as_deref() == Some(id) && self.is_running() {
+            return Ok(());
+        }
+        self.spawn(&paths.bin, &args, id)?;
+        self.args = args;
+        Ok(())
     }
 
     /// Состояние службы (с кэшем); новые строки её журнала переносятся в журнал программы.

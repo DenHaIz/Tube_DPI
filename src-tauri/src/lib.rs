@@ -65,6 +65,10 @@ struct App {
     /// Ход обновления для окна: «Скачиваю 40 %», «Устанавливаю…».
     updating: Mutex<Option<String>>,
     update_checking: AtomicBool,
+    /// Запущена игра с античитом (название античита): движок в это время не перезапускается.
+    game: Mutex<Option<&'static str>>,
+    /// Интернет идёт через VPN (имя адаптера): обход не нужен, проверки и подбор не идут.
+    vpn: Mutex<Option<String>>,
 }
 
 impl App {
@@ -172,6 +176,38 @@ impl App {
     fn running(&self) -> bool {
         self.engine.lock().unwrap().is_running()
     }
+
+    /// Игра с античитом запущена, а обход работает: перезапуск движка (смена стратегии, подбор) выключил бы
+    /// обход до конца игры — античит не даёт открыть WinDivert заново. Возвращает название античита.
+    fn game_lock(&self) -> Option<&'static str> {
+        let game = system::anticheat();
+        *self.game.lock().unwrap() = game;
+        game.filter(|_| self.running())
+    }
+}
+
+/// Проверки с запомненным видеоузлом YouTube. Узел сети меняется (VPN, другой провайдер, перестройка CDN):
+/// YouTube открывается, а старый узел нет — узнать новый и проверить ещё раз, иначе «не работает» любая стратегия.
+async fn checks_fresh(st: &App) -> Vec<CheckResult> {
+    let host = st.settings.lock().unwrap().video_host.clone();
+    let res = checks::run(host.as_deref()).await;
+    let ok = |id: &str| res.iter().any(|c| c.id == id && c.ok);
+    if !ok("youtube") || (host.is_some() && ok("video")) {
+        return res;
+    }
+    match checks::discover_video_host().await {
+        Some(h) if host.as_deref() != Some(h.as_str()) => {
+            st.log(format!("видеоузел: {h}"));
+            st.settings.lock().unwrap().video_host = Some(h.clone());
+            st.save();
+            checks::run(Some(&h)).await
+        }
+        _ => res,
+    }
+}
+
+fn game_text(game: &str) -> String {
+    format!("Идёт игра с античитом ({game}): он не даёт перезапустить обход. Стратегия сменится после закрытия игры")
 }
 
 impl App {
@@ -203,6 +239,8 @@ impl App {
             update: Mutex::new(None),
             updating: Mutex::new(None),
             update_checking: AtomicBool::new(false),
+            game: Mutex::new(None),
+            vpn: Mutex::new(None),
         })
     }
 }
@@ -240,6 +278,8 @@ struct StateDto {
     update_checking: bool,
     /// Установлено установщиком — может обновляться само (портативная — только ссылка на релиз).
     installed: bool,
+    game: Option<&'static str>,
+    vpn: Option<String>,
 }
 
 /// Тема окна (заголовок и цвета WebView2) — только при изменении.
@@ -280,6 +320,8 @@ fn get_state(app: AppHandle, st: AppState) -> StateDto {
         updating: st.updating.lock().unwrap().clone(),
         update_checking: st.update_checking.load(Ordering::Relaxed),
         installed: INSTALLED.load(Ordering::Relaxed),
+        game: *st.game.lock().unwrap(),
+        vpn: st.vpn.lock().unwrap().clone(),
         settings,
     }
 }
@@ -442,7 +484,16 @@ fn set_bypass(app: &AppHandle, st: &Arc<App>, on: bool) -> Result<(), String> {
         Some(id) => {
             st.cancel.store(true, Ordering::Relaxed);
             // Включено сохраняется только после удачного запуска: иначе сторож перезапускал бы сбойную.
-            st.start(&id).map_err(|e| e.to_string())?;
+            // Исключение — игра с античитом: обход включится сам, когда её закроют.
+            if let Err(e) = st.start(&id) {
+                if let Some(game) = system::anticheat() {
+                    st.settings.lock().unwrap().enabled = true;
+                    st.save();
+                    st.notice(format!("Античит игры ({game}) не даёт включить обход — он включится сам после её закрытия"));
+                    return Ok(());
+                }
+                return Err(e.to_string());
+            }
             st.settings.lock().unwrap().enabled = true;
             st.save();
             *st.notice.lock().unwrap() = None;
@@ -466,6 +517,9 @@ fn choose_strategy(st: &Arc<App>, id: &str) -> Result<(), String> {
     }
     if !ELEVATED.load(Ordering::Relaxed) {
         return Err("нужны права администратора".into());
+    }
+    if let Some(game) = st.game_lock() {
+        return Err(game_text(game));
     }
     st.cancel.store(true, Ordering::Relaxed);
     st.start(id).map_err(|e| e.to_string())?;
@@ -511,8 +565,7 @@ async fn check_now(st: &Arc<App>) {
     }
     st.changed();
     let generation = st.generation();
-    let host = st.settings.lock().unwrap().video_host.clone();
-    let res = checks::run(host.as_deref()).await;
+    let res = checks_fresh(st).await;
     st.checking.store(false, Ordering::Relaxed);
     st.record(generation, res);
 }
@@ -772,6 +825,17 @@ fn cancelled(st: &App) {
 }
 
 async fn pick(st: &App) {
+    // До остановки движка: во время игры с античитом остановленный обход не запустится до её конца,
+    // а через VPN проверки показывают VPN, а не стратегии.
+    if let Some(game) = st.game_lock() {
+        st.notice(game_text(game));
+        return;
+    }
+    if let Some(vpn) = tokio::task::spawn_blocking(system::vpn_route).await.ok().flatten() {
+        *st.vpn.lock().unwrap() = Some(vpn.clone());
+        st.notice(format!("Интернет идёт через VPN ({vpn}) — подбирать стратегию сейчас не нужно. Выключите VPN, и обход подберётся сам"));
+        return;
+    }
     st.stop();
     *st.notice.lock().unwrap() = None;
     st.log("— подбор стратегии —");
@@ -786,8 +850,10 @@ async fn pick(st: &App) {
         st.notice("Нет интернета — подбор отложен");
         return;
     }
-    let mut host = st.settings.lock().unwrap().video_host.clone();
-    let base = checks::run(host.as_deref()).await;
+    let base = checks_fresh(st).await;
+    // Провалы этого подбора не портят порядок, если рабочей не найдётся вовсе: тогда дело в сети, а не в стратегиях.
+    let failed_before = st.settings.lock().unwrap().failed_at.clone();
+    let mut dead = 0;
     if passed(&base) {
         st.log("без обхода YouTube открывается — подбираю всё равно");
     }
@@ -795,7 +861,8 @@ async fn pick(st: &App) {
     let ids = st.strategy_ids();
     let order = st.settings.lock().unwrap().order(&ids);
     let total = order.len();
-    let mut best: Option<(String, (usize, u64))> = None;
+    // Лучшая из неполных: сначала те, с которыми открывается YouTube, потом по числу проверок, потом по времени.
+    let mut best: Option<(String, (usize, usize, u64))> = None;
     // Режим обхода для видео (YouTube WS) тоже подбирается: в части сетей он рвёт TCP-соединения
     // с googlevideo.com, и тогда видео открывается только без него (проверено на ПК в России).
     let mut opts = st.settings.lock().unwrap().options.clone();
@@ -814,18 +881,23 @@ async fn pick(st: &App) {
         tokio::time::sleep(Duration::from_millis(1500)).await;
         if !st.running() {
             st.log(format!("{id}: winws2 не запустился"));
+            // Драйвер WinDivert не открывается (античит игры, другой перехватчик) — дальше перебирать бесполезно.
+            dead += 1;
+            if dead >= 2 {
+                st.settings.lock().unwrap().failed_at = failed_before;
+                st.save();
+                let why = match system::anticheat() {
+                    Some(game) => format!("античит игры ({game}) не даёт его запустить — обход включится сам после её закрытия"),
+                    None => "драйвер WinDivert занят — сторож попробует снова".into(),
+                };
+                st.notice(format!("Обход не запускается: {why}"));
+                st.restore_after_cancel();
+                return;
+            }
             continue;
         }
-        let mut res = checks::run(host.as_deref()).await;
-        // Видеоузел сети ищется один раз — через первую стратегию, с которой открылся YouTube.
-        if host.is_none() && res.iter().any(|c| c.id == "youtube" && c.ok) {
-            if let Some(h) = checks::discover_video_host().await {
-                st.log(format!("видеоузел: {h}"));
-                st.settings.lock().unwrap().video_host = Some(h.clone());
-                host = Some(h);
-                res = checks::run(host.as_deref()).await;
-            }
-        }
+        dead = 0;
+        let mut res = checks_fresh(st).await;
         // YouTube и превью открываются, а видеоузел нет — пробуем другие режимы YouTube WS.
         let ok = |r: &[CheckResult], id: &str| r.iter().any(|c| c.id == id && c.ok);
         if !passed(&res) && ok(&res, "youtube") && ok(&res, "thumbs") && !ok(&res, "video") {
@@ -840,7 +912,7 @@ async fn pick(st: &App) {
                     Err(_) => continue,
                 }
                 tokio::time::sleep(Duration::from_millis(1500)).await;
-                let r = checks::run(host.as_deref()).await;
+                let r = checks_fresh(st).await;
                 let video = ok(&r, "video");
                 st.log(format!("{}: видео с режимом {} — {}", title(id), ws_title(ws), if video { "открывается" } else { "нет" }));
                 if passed(&r) {
@@ -870,7 +942,7 @@ async fn pick(st: &App) {
             // Второй круг: случайный успех на одном соединении не считается.
             tokio::time::sleep(Duration::from_millis(400)).await;
             let generation = st.generation();
-            let again = checks::run(host.as_deref()).await;
+            let again = checks_fresh(st).await;
             st.record(generation, again.clone());
             if st.cancel.load(Ordering::Relaxed) {
                 return cancelled(st);
@@ -896,8 +968,9 @@ async fn pick(st: &App) {
             }
         }
         st.settings.lock().unwrap().mark_failed(id);
-        if best.as_ref().is_none_or(|(_, b)| sc.0 > b.0 || (sc.0 == b.0 && sc.1 < b.1)) {
-            best = Some((id.clone(), sc));
+        let key = (ok(&res, "youtube") as usize, sc.0, sc.1);
+        if best.as_ref().is_none_or(|(_, b)| (key.0, key.1) > (b.0, b.1) || ((key.0, key.1) == (b.0, b.1) && key.2 < b.2)) {
+            best = Some((id.clone(), key));
         }
     }
     // Пока шла последняя проверка, пользователь мог выбрать стратегию сам — её не трогать.
@@ -905,9 +978,10 @@ async fn pick(st: &App) {
         st.save();
         return cancelled(st);
     }
+    st.settings.lock().unwrap().failed_at = failed_before;
     st.save();
     st.pick_full.store(false, Ordering::Relaxed);
-    match best.filter(|(_, sc)| sc.0 > 0) {
+    match best.filter(|(_, sc)| sc.1 > 0) {
         Some((id, _)) => {
             let opts = st.settings.lock().unwrap().options.clone();
             if !matches!(st.start_for_pick(&id, &opts), Ok(true)) {
@@ -943,20 +1017,55 @@ fn title(id: &str) -> String {
 
 // ---------- Сторож ----------
 
-/// Раз в минуту: перезапуск упавшего winws2 и обновление трея. Автосмена стратегии (настройка watchdog):
-/// YouTube и Discord проверяются раз в 5 минут, после сбоя — каждую минуту; два сбоя подряд — переподбор.
+/// Сторож. Раз в 15 с (дёшево: список процессов и маршрут) — игра с античитом, VPN, упавший winws2.
+/// Проверка YouTube и Discord: раз в 3 минуты, после сбоя — через 20 с; два сбоя подряд — переподбор
+/// (сначала удачные раньше стратегии, первая полностью рабочая включается сразу).
+/// Во время игры с античитом движок не перезапускается: античит не даёт открыть WinDivert заново,
+/// а работающий обход не трогает. Переподбор, если нужен, — сразу после закрытия игры.
 async fn watchdog(app: AppHandle, st: Arc<App>) {
-    const HEALTHY_EVERY: Duration = Duration::from_secs(300);
+    const TICK: Duration = Duration::from_secs(15);
+    const HEALTHY_EVERY: Duration = Duration::from_secs(180);
+    const RETRY_AFTER: Duration = Duration::from_secs(20);
+    // Прошлый подбор не нашёл полностью рабочей стратегии — следующий не раньше чем через 10 минут.
+    const REPICK_BACKOFF: Duration = Duration::from_secs(10 * 60);
+    let now = std::time::Instant::now;
     let mut fails = 0;
-    const REPICK_BACKOFF: Duration = Duration::from_secs(30 * 60);
-    let mut last_ok: Option<std::time::Instant> = None;
+    let mut next_check = now() + Duration::from_secs(30);
     let mut last_repick: Option<std::time::Instant> = None;
-    // Мешает другой обходчик — искать его (tasklist, sc) не каждую минуту, а раз в 5 минут.
+    let mut next_restart = now();
+    // Мешает другой обходчик — искать его (tasklist, sc) не на каждом шаге, а раз в минуту.
     let mut conflict_wait = 0u32;
+    let mut repick_after_game = false;
+    let mut tick = 0u64;
     loop {
-        tokio::time::sleep(Duration::from_secs(60)).await;
+        tokio::time::sleep(TICK).await;
+        tick += 1;
         // Тема Windows («как в Windows») могла смениться — трей сверится и перекрасится, если нужно.
-        st.changed();
+        if tick % 4 == 0 {
+            st.changed();
+        }
+        let (game, vpn) = tokio::task::spawn_blocking(|| (system::anticheat(), system::vpn_route())).await.unwrap_or((None, None));
+        let game_changed = std::mem::replace(&mut *st.game.lock().unwrap(), game) != game;
+        let vpn_changed = { let mut v = st.vpn.lock().unwrap(); std::mem::replace(&mut *v, vpn.clone()) != vpn };
+        if game_changed || vpn_changed {
+            st.changed();
+            match (&game, game_changed) {
+                (Some(g), true) => st.log(format!("игра с античитом ({g}) — обход не перезапускается до её закрытия")),
+                (None, true) => st.log("игра закрыта"),
+                _ => {}
+            }
+            if vpn_changed {
+                st.log(match &vpn {
+                    Some(v) => format!("интернет через VPN ({v}) — проверки на паузе"),
+                    None => "VPN выключен".into(),
+                });
+            }
+            // Сеть или игра изменились — проверить сразу, без ожидания и паузы переподбора.
+            fails = 0;
+            last_repick = None;
+            next_check = now();
+            next_restart = now();
+        }
         let (enabled, watch, selected) = {
             let s = st.settings.lock().unwrap();
             (s.enabled, s.watchdog, s.strategy.clone())
@@ -969,6 +1078,11 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
         // но не поверх другой программы обхода: два WinDivert-обходчика сразу ломают сеть.
         if !st.running() {
             let Some(id) = selected.filter(|id| st.known(id)) else { continue };
+            // Во время игры с античитом запуск не удастся — пробовать раз в минуту, после игры — сразу.
+            if now() < next_restart {
+                continue;
+            }
+            next_restart = now() + if game.is_some() { Duration::from_secs(60) } else { TICK };
             if conflict_wait > 0 {
                 conflict_wait -= 1;
                 continue;
@@ -983,48 +1097,72 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
             }
             st.log("winws2 не работает — перезапуск");
             if st.start(&id).is_ok() {
-                st.changed();
-                spawn_check(st.clone(), 2500);
-                spawn_reset(st.clone());
+                tokio::time::sleep(Duration::from_millis(1500)).await;
             }
-            last_ok = None;
+            if st.running() {
+                st.changed();
+                spawn_check(st.clone(), 1000);
+                spawn_reset(st.clone());
+                fails = 0;
+                next_check = now() + HEALTHY_EVERY;
+            } else if let Some(g) = game {
+                let text = format!("Античит игры ({g}) не даёт запустить обход — он включится сам после её закрытия");
+                if st.notice.lock().unwrap().as_deref() != Some(text.as_str()) {
+                    st.notice(text);
+                }
+            }
             continue;
         }
-        if !watch {
+        if !watch || vpn.is_some() {
+            fails = 0;
             continue;
         }
-        if fails == 0 && last_ok.is_some_and(|t| t.elapsed() < HEALTHY_EVERY) {
+        if game.is_none() && repick_after_game {
+            repick_after_game = false;
+            next_check = now();
+        }
+        if now() < next_check {
             continue;
         }
         let generation = st.generation();
-        let host = st.settings.lock().unwrap().video_host.clone();
-        let res = checks::run(host.as_deref()).await;
+        let res = checks_fresh(&st).await;
         st.record(generation, res.clone());
         if passed(&res) {
             fails = 0;
-            last_ok = Some(std::time::Instant::now());
+            next_check = now() + HEALTHY_EVERY;
             continue;
         }
-        last_ok = None;
         if !checks::online().await {
+            next_check = now() + Duration::from_secs(60);
             continue;
         }
         fails += 1;
         let broken: Vec<&str> = res.iter().filter(|c| !c.ok).map(|c| c.title).collect();
         st.log(format!("сторож: не работает {} ({fails}/2)", broken.join(", ")));
-        if fails >= 2 {
-            fails = 0;
-            // Прошлый подбор не нашёл полностью рабочей стратегии — новый не раньше чем через 30 минут.
-            if !st.pick_full.load(Ordering::Relaxed) && last_repick.is_some_and(|t: std::time::Instant| t.elapsed() < REPICK_BACKOFF) {
-                continue;
-            }
-            last_repick = Some(std::time::Instant::now());
-            if let Some(id) = st.engine.lock().unwrap().strategy.clone() {
-                st.settings.lock().unwrap().mark_failed(&id);
-            }
-            st.log("сторож: переподбор");
-            spawn_pick(app.clone(), st.clone());
+        next_check = now() + RETRY_AFTER;
+        if fails < 2 {
+            continue;
         }
+        fails = 0;
+        if let Some(g) = game {
+            if !repick_after_game {
+                repick_after_game = true;
+                st.notice(game_text(g));
+            }
+            next_check = now() + HEALTHY_EVERY;
+            continue;
+        }
+        if !st.pick_full.load(Ordering::Relaxed) && last_repick.is_some_and(|t| t.elapsed() < REPICK_BACKOFF) {
+            next_check = now() + HEALTHY_EVERY;
+            continue;
+        }
+        last_repick = Some(now());
+        if let Some(id) = st.engine.lock().unwrap().strategy.clone() {
+            st.settings.lock().unwrap().mark_failed(&id);
+        }
+        st.log("сторож: переподбор");
+        spawn_pick(app.clone(), st.clone());
+        next_check = now() + HEALTHY_EVERY;
     }
 }
 
