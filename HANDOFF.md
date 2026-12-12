@@ -107,7 +107,7 @@ cargo tauri build                             # target\release\TubeDPI.exe и bu
 ```
 
 - `cargo build` кладёт exe как `target\release\tube-dpi.exe`; `TubeDPI.exe` (mainBinaryName) появляется только после `cargo tauri build` — не перепутать старый `TubeDPI.exe` со свежей сборкой.
-- Манифест `asInvoker`, права приложение просит само (`system::relaunch_elevated`). Для разработки без UAC — `--no-elevate` (обход тогда не работает, окно — да). `--minimized` — старт в трей (так запускает задача планировщика).
+- Манифест `asInvoker`. Установленная версия (с 1.1) работает без прав через службу (см. «Служба»); портативная просит права сама (`system::relaunch_elevated`). Для разработки без UAC — `--no-elevate` (служба не ищется, обход не работает, окно — да). `--minimized` — старт в трей (так запускает автозапуск из `HKLM\…\Run`). Ключи службы: `--service` (её запускает диспетчер служб), `--install-service`, `--uninstall-service [--purge [--settings]]`, `--stop-service`.
 - Папка данных WebView2 задаётся сама (`system::webview_dir`, окно создаётся в `setup`, в конфиге `"create": false`): стандартная `%LOCALAPPDATA%\com.tube.dpi.desktop\EBWebView` в 0.6 давала «не может выполнять чтение и запись в своём каталоге данных».
 
 ## Проверка на ПК владельца
@@ -118,7 +118,7 @@ cargo tauri build                             # target\release\TubeDPI.exe и bu
 - Окно на рабочем столе ноутбука: задача планировщика `TubeDPI-test-run` (`/IT /RL HIGHEST`, запускает `C:\Users\Mate\tdpi\rungui.cmd`), снимок экрана — задача `TubeDPI-test-shot` (`shot.ps1` → `shot.png`). Задачам нужен `New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries`: от батареи они иначе висят в очереди (`Queued`).
 - Снимок экрана — только из процесса с `SetProcessDPIAware` (экран 1920×1200 при 150 %), иначе получается обрезанный левый верхний угол и кажется, что окно вылезает за край.
 - Снимок меню трея — `scripts/tray_shot.ps1`: шлёт окну `tray_icon_app` правый щелчок (сообщение 6002) и снимает экран; с 1.0.4 щелчок открывает своё окно-меню, снимать через ~1 с (окно создаётся при первом открытии).
-- Состояние на 08.12.2026 (с тех пор ноутбук был выключен, 1.0–1.0.4 там не ставились): установлен 0.6.2 (Program Files) — встроенным обновлением с него не обновиться, ставить установщик 1.0.4 вручную (`setup.exe /S`, сам закроет старую версию); обход включён (ALT4, YouTube WS выключен), прокси Telegram включён. При тестах настройки перезаписывались, и Telegram Desktop там, вероятно, со старым секретом (в журнале «неверный секрет или протокол») — нажать «Подключить Telegram». Тестовые задачи планировщика и ключ SSH оставлены для следующих проверок.
+- Состояние на 08.12.2026 (с тех пор ноутбук был выключен, 1.0–1.1 там не ставились): установлен 0.6.2 (Program Files) — встроенным обновлением с него не обновиться, ставить установщик 1.1 вручную (`setup.exe /S`, сам закроет старую версию); обход включён (ALT4, YouTube WS выключен), прокси Telegram включён. При тестах настройки перезаписывались, и Telegram Desktop там, вероятно, со старым секретом (в журнале «неверный секрет или протокол») — нажать «Подключить Telegram». Тестовые задачи планировщика и ключ SSH оставлены для следующих проверок.
 - `general*.bat` Flowseal в неинтерактивной сессии виснут: `start` наследует перенаправленный вывод, и PowerShell ждёт, пока winws2 не закроется. Запускать winws2 напрямую или через `--diag`.
 
 ## Домашний ПК владельца
@@ -137,7 +137,7 @@ cargo tauri build                             # target\release\TubeDPI.exe и bu
 gh release create vX.Y.Z dist\TubeDPI-X.Y.Z-setup.exe dist\TubeDPI-X.Y.Z-portable.zip --repo DenHaIz/Tube_DPI --target main --title "Tube DPI X.Y.Z" --notes-file dist\notes-X.Y.Z.md
 ```
 
-Перед выкладкой — полная проверка на ноутбуке владельца: тихая установка поверх (`setup.exe /S`), `--diag-pick` из Program Files, окно через задачу `TubeDPI-test-run` и снимок экрана (владелец просит проверять так каждую версию). Картинки установщика (`windows/installer-sidebar.bmp` 164×314, `installer-header.bmp` 150×57, 24 бит) нарисованы HTML-страницей (логотип из `ui/index.html`) через headless Edge и обрезаны `System.Drawing` в PowerShell (Python без PIL).
+Перед выкладкой — показать владельцу снимки нового вида трея и установщика (он просит). Полная проверка на ноутбуке владельца: тихая установка поверх (`setup.exe /S`), `sc query TubeDPI`, `--diag-pick` из Program Files, окно через задачу `TubeDPI-test-run` и снимок экрана (владелец просит проверять так каждую версию). Картинки установщика (`windows/installer-sidebar.bmp` 164×314, `installer-header.bmp` 150×57, 24 бит) нарисованы HTML-страницей (логотип из `ui/index.html`) через headless Edge и обрезаны `System.Drawing` в PowerShell (Python без PIL).
 
 ## Грабли
 
