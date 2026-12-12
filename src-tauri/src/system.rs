@@ -57,24 +57,22 @@ pub struct Conflict {
 const PROCESSES: [&str; 3] = ["winws.exe", "winws2.exe", "goodbyedpi.exe"];
 const SERVICES: [&str; 3] = ["zapret", "GoodbyeDPI", "winws1"];
 
+/// Служба работает. Через диспетчер служб напрямую: без запуска sc.exe (поиск чужих обходчиков идёт
+/// раз в 30 с, пока открыто окно, и в стороже).
 fn service_running(name: &str) -> bool {
-    run("sc", &["query", name]).is_some_and(|s| s.contains("RUNNING"))
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return false };
+    let Ok(service) = manager.open_service(name, ServiceAccess::QUERY_STATUS) else { return false };
+    service.query_status().is_ok_and(|s| s.current_state == ServiceState::Running)
 }
 
 /// Другие обходчики на WinDivert: два перехватчика одновременно ломают друг друга.
 pub fn conflicts(own_pid: Option<u32>) -> Vec<Conflict> {
     let mut out = Vec::new();
-    if let Some(list) = run("tasklist", &["/FO", "CSV", "/NH"]) {
-        for line in list.lines() {
-            let cols: Vec<&str> = line.split("\",\"").map(|c| c.trim_matches('"')).collect();
-            if cols.len() < 2 {
-                continue;
-            }
-            let name = cols[0].to_lowercase();
-            let pid: Option<u32> = cols[1].parse().ok();
-            if PROCESSES.contains(&name.as_str()) && pid != own_pid {
-                out.push(Conflict { kind: "process", name: format!("{} (PID {})", cols[0], cols[1]) });
-            }
+    for (pid, name) in process_list() {
+        if PROCESSES.contains(&name.as_str()) && Some(pid) != own_pid {
+            out.push(Conflict { kind: "process", name: format!("{name} (PID {pid})") });
         }
     }
     for s in SERVICES {
@@ -104,8 +102,13 @@ pub fn stop_conflicts(own_pid: Option<u32>) {
     }
 }
 
-/// Имена всех процессов (в нижнем регистре). Список виден и без прав администратора; занимает миллисекунды.
+/// Имена всех процессов (в нижнем регистре).
 fn process_names() -> Vec<String> {
+    process_list().into_iter().map(|(_, n)| n).collect()
+}
+
+/// Все процессы: PID и имя в нижнем регистре. Виден и без прав администратора; занимает миллисекунды.
+fn process_list() -> Vec<(u32, String)> {
     use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
@@ -121,7 +124,7 @@ fn process_names() -> Vec<String> {
         let mut more = Process32FirstW(snap, &mut e) != 0;
         while more {
             let len = e.szExeFile.iter().position(|c| *c == 0).unwrap_or(e.szExeFile.len());
-            out.push(String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase());
+            out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..len]).to_lowercase()));
             more = Process32NextW(snap, &mut e) != 0;
         }
         CloseHandle(snap);
@@ -132,16 +135,15 @@ fn process_names() -> Vec<String> {
 /// Античиты игр. Пока игра с ними запущена, драйвер WinDivert заново не открывается (проверено с Rust и
 /// Easy Anti-Cheat: «error opening filter: The object is referenced by other objects…» до закрытия игры),
 /// а уже работающий winws2 продолжает работать. Поэтому во время игры движок не перезапускается.
+/// Только античиты, которые работают, пока открыта игра: клиент FACEIT и служба PunkBuster работают всегда —
+/// с ними «игра» не заканчивалась бы, и стратегия не менялась бы никогда.
 const ANTICHEATS: &[(&str, &str)] = &[
     ("easyanticheat.exe", "Easy Anti-Cheat"),
     ("easyanticheat_eos.exe", "Easy Anti-Cheat"),
     ("beservice.exe", "BattlEye"),
     ("beservice_x64.exe", "BattlEye"),
     ("eaanticheat.gameservice.exe", "EA Anti-Cheat"),
-    ("faceitservice.exe", "FACEIT"),
-    ("faceit.exe", "FACEIT"),
     ("sguard64.exe", "ACE"),
-    ("pnkbstra.exe", "PunkBuster"),
     ("gamemon64.des", "GameGuard"),
     ("xxd-0.xem", "XIGNCODE"),
 ];
@@ -956,6 +958,7 @@ mod tests {
     #[ignore]
     fn route_and_games() {
         println!("vpn={:?} anticheat={:?}", super::vpn_route(), super::anticheat());
+        println!("conflicts={:?} winmgmt={}", super::conflicts(None).iter().map(|c| c.name.clone()).collect::<Vec<_>>(), super::service_running("Winmgmt"));
         assert!(super::process_names().iter().any(|n| n == "explorer.exe" || n == "svchost.exe"));
     }
 }

@@ -195,6 +195,15 @@ async fn checks_fresh(st: &App) -> Vec<CheckResult> {
     if !ok("youtube") || (host.is_some() && ok("video")) {
         return res;
     }
+    // Страница просмотра весит около мегабайта: искать узел не чаще раза в минуту (подбор проверяет десятки стратегий).
+    static LAST: Mutex<Option<std::time::Instant>> = Mutex::new(None);
+    {
+        let mut last = LAST.lock().unwrap();
+        if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
+            return res;
+        }
+        *last = Some(std::time::Instant::now());
+    }
     match checks::discover_video_host().await {
         Some(h) if host.as_deref() != Some(h.as_str()) => {
             st.log(format!("видеоузел: {h}"));
@@ -354,7 +363,12 @@ async fn check_for_update(app: &AppHandle, st: &Arc<App>) {
                 let s = st.settings.lock().unwrap();
                 s.auto_update && s.skip_auto_update.as_deref() != st.update.lock().unwrap().as_ref().map(|u| u.version.as_str())
             };
-            if auto && can_self_update() && st.picking.lock().unwrap().is_none() {
+            // Во время игры с античитом не ставить: установка перезапускает движок, и обход пропал бы до конца игры.
+            let game = tokio::task::spawn_blocking(system::anticheat).await.ok().flatten();
+            if auto && game.is_some() {
+                st.log("обновление отложено: идёт игра с античитом");
+            }
+            if auto && game.is_none() && can_self_update() && st.picking.lock().unwrap().is_none() {
                 if let Err(e) = install_update_now(app, st).await {
                     st.notice(format!("Обновление не установилось: {e}"));
                 }
@@ -519,6 +533,8 @@ fn choose_strategy(st: &Arc<App>, id: &str) -> Result<(), String> {
         return Err("нужны права администратора".into());
     }
     if let Some(game) = st.game_lock() {
+        // Из трея ошибка не видна — сообщение и в окне.
+        st.notice(game_text(game));
         return Err(game_text(game));
     }
     st.cancel.store(true, Ordering::Relaxed);
@@ -1082,7 +1098,7 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
             if now() < next_restart {
                 continue;
             }
-            next_restart = now() + if game.is_some() { Duration::from_secs(60) } else { TICK };
+            next_restart = now() + if game.is_some() { Duration::from_secs(300) } else { TICK };
             if conflict_wait > 0 {
                 conflict_wait -= 1;
                 continue;

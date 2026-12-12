@@ -1,6 +1,6 @@
 [package]
 name = "tube-dpi"
-version = "1.1.1"
+version = "1.1.2"
 description = "Tube DPI — обход блокировок YouTube, Discord и Telegram для Windows"
 authors = ["DenHaIz"]
 license = "MIT"
