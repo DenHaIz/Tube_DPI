@@ -46,6 +46,17 @@ pub fn log_seq() -> u64 {
     LOG_SEQ.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Строка только в файл журнала (паника: окна и списка строк может уже не быть).
+pub fn file_log(line: &str) {
+    if let Some(f) = LOG_FILE.get() {
+        use std::io::Write;
+        let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
+        if let Ok(mut f) = f.lock() {
+            let _ = writeln!(f, "[{t:8.1}] {line}");
+        }
+    }
+}
+
 pub fn push_log(log: &Log, line: impl Into<String>) {
     let line = line.into();
     if let Some(f) = LOG_FILE.get() {
@@ -95,6 +106,12 @@ pub struct Engine {
     remote: Option<Remote>,
     /// Аргументы работающего winws2: тот же запуск ещё раз — без перезапуска.
     args: Vec<String>,
+    /// Запущен со сборкой стратегий (build_switchable): имена по номерам переключателя.
+    switch_ids: Vec<String>,
+    /// Настройки, с которыми запущен winws2.
+    opts: Option<crate::strategies::Options>,
+    /// Стратегия сменена переключателем (без перезапуска): аргументы запуска относятся к прежней.
+    switched: bool,
 }
 
 #[derive(Default)]
@@ -124,12 +141,23 @@ impl Engine {
             }
             job
         };
-        Self { child: None, job, strategy: None, generation: 0, log, remote: None, args: Vec::new() }
+        Self { child: None, job, strategy: None, generation: 0, log, remote: None, args: Vec::new(), switch_ids: Vec::new(), opts: None, switched: false }
     }
 
     /// Движок в службе: состояние берётся у неё (если она уже запустила стратегию — продолжить с ней).
     pub fn new_remote(log: Log) -> Self {
-        let mut e = Self { child: None, job: std::ptr::null_mut(), strategy: None, generation: 0, log, remote: Some(Remote { seq: u64::MAX, last: None }), args: Vec::new() };
+        let mut e = Self {
+            child: None,
+            job: std::ptr::null_mut(),
+            strategy: None,
+            generation: 0,
+            log,
+            remote: Some(Remote { seq: u64::MAX, last: None }),
+            args: Vec::new(),
+            switch_ids: Vec::new(),
+            opts: None,
+            switched: false,
+        };
         if let Some(st) = e.remote_status(true) {
             e.strategy = st.strategy.filter(|_| st.running);
         }
@@ -137,9 +165,9 @@ impl Engine {
     }
 
     /// Запуск стратегии: сам (с правами) или через службу. Аргументы собираются из имени и настроек.
-    pub fn start(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options) -> anyhow::Result<()> {
+    pub fn start(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options, prefer: &[String]) -> anyhow::Result<()> {
         if self.remote.is_some() {
-            crate::service::command(&crate::service::Request::Start { id: id.to_string(), options: opts.clone() })?;
+            crate::service::command(&crate::service::Request::Start { id: id.to_string(), options: opts.clone(), prefer: prefer.to_vec() })?;
             self.generation += 1;
             self.strategy = Some(id.to_string());
             if let Some(r) = self.remote.as_mut() {
@@ -147,18 +175,97 @@ impl Engine {
             }
             return Ok(());
         }
-        self.start_local(paths, id, opts)
+        self.start_local(paths, id, opts, prefer)
     }
 
-    pub fn start_local(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options) -> anyhow::Result<()> {
-        let args = crate::strategies::build_args(paths, id, opts)?;
+    pub fn start_local(&mut self, paths: &crate::strategies::Paths, id: &str, opts: &crate::strategies::Options, prefer: &[String]) -> anyhow::Result<()> {
         // Уже работает ровно это — не перезапускать: пока открыта игра с античитом (Easy Anti-Cheat и др.),
-        // WinDivert заново не открывается, и перезапуск выключил бы обход до конца игры.
+        // WinDivert заново не открывается, и перезапуск выключил бы обход до конца игры. В том числе если
+        // стратегию уже сменил переключатель.
+        if self.switched && self.strategy.as_deref() == Some(id) && self.opts.as_ref() == Some(opts) && self.is_running() {
+            return Ok(());
+        }
+        // Со сменой во время игр — сборка совместимых стратегий (выбранная — первая, работает только она);
+        // не собралась — обычный запуск одной стратегии.
+        let switchable = if opts.game_switch {
+            match crate::strategies::build_switchable(paths, id, opts, prefer)
+                .and_then(|r| crate::strategies::ensure_select_lua(paths).map(|_| r))
+                .and_then(|r| crate::strategies::write_selection(paths, 1).map(|_| r))
+            {
+                Ok(r) => Some(r),
+                Err(e) => {
+                    push_log(&self.log, format!("смена стратегии во время игр недоступна: {e}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if let Some((args, ids)) = switchable {
+            if self.args == args && self.strategy.as_deref() == Some(id) && self.is_running() {
+                return Ok(());
+            }
+            // Не запустился (длинная командная строка и т. п.) или сразу вышел (ошибка в Lua, старый движок) —
+            // обычный запуск одной стратегии: обход важнее смены во время игр.
+            let spawned = self.spawn(&paths.bin, &args, id);
+            if let Err(e) = &spawned {
+                push_log(&self.log, format!("сборка стратегий: {e}"));
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(1200));
+            }
+            if spawned.is_ok() && self.is_running() {
+                push_log(&self.log, format!("смена во время игр: {} совместимых стратегий", ids.len()));
+                self.args = args;
+                self.switch_ids = ids;
+                self.opts = Some(opts.clone());
+                self.switched = false;
+                return Ok(());
+            }
+            push_log(&self.log, "сборка стратегий не запустилась — обычный запуск");
+        }
+        let args = crate::strategies::build_args(paths, id, opts)?;
         if self.args == args && self.strategy.as_deref() == Some(id) && self.is_running() {
             return Ok(());
         }
         self.spawn(&paths.bin, &args, id)?;
         self.args = args;
+        self.switch_ids.clear();
+        self.opts = Some(opts.clone());
+        self.switched = false;
+        Ok(())
+    }
+
+    /// Стратегии работающей сборки с переключателем (пусто — запущена одна стратегия).
+    pub fn bundle(&mut self) -> Vec<String> {
+        if self.remote.is_some() {
+            return self.remote_status(true).map(|s| s.bundle).unwrap_or_default();
+        }
+        self.switch_ids.clone()
+    }
+
+    /// Сменить стратегию без перезапуска winws2 (во время игры с античитом). Ошибка — если winws2 запущен
+    /// не со сборкой или в ней нет этой стратегии.
+    pub fn switch(&mut self, paths: &crate::strategies::Paths, id: &str) -> anyhow::Result<()> {
+        if self.remote.is_some() {
+            crate::service::command(&crate::service::Request::Switch { id: id.to_string() })?;
+            self.generation += 1;
+            self.strategy = Some(id.to_string());
+            if let Some(r) = self.remote.as_mut() {
+                r.last = None;
+            }
+            return Ok(());
+        }
+        if !self.is_running() {
+            anyhow::bail!("обход не работает");
+        }
+        let Some(n) = self.switch_ids.iter().position(|s| s == id) else {
+            anyhow::bail!("эту стратегию нельзя включить без перезапуска обхода");
+        };
+        crate::strategies::write_selection(paths, n + 1)?;
+        push_log(&self.log, format!("⇄ смена без перезапуска: {id}"));
+        self.generation += 1;
+        self.strategy = Some(id.to_string());
+        self.switched = n != 0;
         Ok(())
     }
 
@@ -244,6 +351,8 @@ impl Engine {
             push_log(&self.log, "■ остановлено");
         }
         self.strategy = None;
+        self.switch_ids.clear();
+        self.switched = false;
     }
 
     pub fn pid(&self) -> Option<u32> {

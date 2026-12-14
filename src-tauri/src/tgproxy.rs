@@ -846,12 +846,16 @@ async fn handle_client(sh: Arc<Shared>, mut client: TcpStream, peer: SocketAddr)
         Ok(Ok(_)) => {}
         Ok(Err(_)) => return, // ушёл до рукопожатия
         Err(_) => {
-            sh.log(format!("{label} таймаут рукопожатия"));
+            if bad_handshake_log_allowed() {
+                sh.log(format!("{label} таймаут рукопожатия"));
+            }
             return;
         }
     }
     let Some(ci) = parse_client_init(&init, &sh.secret) else {
-        sh.log(format!("{label} неверный секрет или протокол"));
+        if bad_handshake_log_allowed() {
+            sh.log(format!("{label} неверный секрет или протокол"));
+        }
         drain_bad(&mut client).await;
         return;
     };
@@ -952,6 +956,21 @@ fn bind_listener(port: u16) -> std::io::Result<TcpListener> {
 }
 
 /// Запускает прокси на 127.0.0.1:port и работает, пока `shutdown` не станет true.
+/// Сколько клиентов прокси обслуживается одновременно (Telegram открывает их десятки, не сотни).
+const MAX_CLIENTS: usize = 256;
+
+/// Неудачные рукопожатия — в журнал не чаще 5 строк в минуту: иначе чужой процесс мог бы забить журнал.
+fn bad_handshake_log_allowed() -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static WINDOW: AtomicU64 = AtomicU64::new(0);
+    static COUNT: AtomicU64 = AtomicU64::new(0);
+    let minute = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs() / 60).unwrap_or(0);
+    if WINDOW.swap(minute, Ordering::Relaxed) != minute {
+        COUNT.store(0, Ordering::Relaxed);
+    }
+    COUNT.fetch_add(1, Ordering::Relaxed) < 5
+}
+
 pub async fn run(
     cfg: TgConfig,
     mut shutdown: watch::Receiver<bool>,
@@ -994,6 +1013,11 @@ pub async fn run(
             }
             acc = listener.accept() => match acc {
                 Ok((stream, peer)) => {
+                    // Не больше MAX_CLIENTS соединений сразу: любой процесс на ПК может открыть их тысячи.
+                    if clients.len() >= MAX_CLIENTS {
+                        drop(stream);
+                        continue;
+                    }
                     clients.spawn(handle_client(sh.clone(), stream, peer));
                 }
                 Err(e) => {

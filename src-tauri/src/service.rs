@@ -31,7 +31,15 @@ const RUN_VALUE: &str = "Tube DPI";
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
     Status { since: u64 },
-    Start { id: String, options: Options },
+    Start {
+        id: String,
+        options: Options,
+        /// Порядок стратегий для сборки с переключателем (рабочие в этой сети — первыми).
+        #[serde(default)]
+        prefer: Vec<String>,
+    },
+    /// Сменить стратегию без перезапуска winws2 (во время игры с античитом).
+    Switch { id: String },
     Stop,
     Reset { video_host: Option<String> },
     StopConflicts,
@@ -50,6 +58,9 @@ pub struct Status {
     pub seq: u64,
     pub lines: Vec<String>,
     pub updating: Option<String>,
+    /// Стратегии сборки с переключателем (пусто — обычный запуск одной стратегии).
+    #[serde(default)]
+    pub bundle: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Default)]
@@ -87,19 +98,60 @@ pub fn connect() -> bool {
 
 /// Открыть канал службы: чтение и запись данных (FILE_GENERIC_READ | FILE_WRITE_DATA) — ровно то, что
 /// разрешено пользователям; общий GENERIC_WRITE включает создание экземпляров канала, и его служба не даёт.
+/// Уровень «только опознание»: сервер канала не может действовать от имени пользователя, даже если имя канала
+/// занял чужой процесс.
 fn open_pipe(name: &str) -> std::io::Result<std::fs::File> {
     use std::os::windows::fs::OpenOptionsExt;
-    std::fs::OpenOptions::new().read(true).write(true).access_mode(0x0012_008B).open(name)
+    const SECURITY_IDENTIFICATION: u32 = 1 << 16;
+    std::fs::OpenOptions::new().read(true).write(true).access_mode(0x0012_008B).security_qos_flags(SECURITY_IDENTIFICATION).open(name)
 }
 
-/// Один запрос — одно соединение: запрос строкой JSON, ответ строкой JSON.
+/// Канал создан службой: её процесс работает в сеансе 0, процессы пользователей — в своих сеансах.
+fn server_is_service(pipe: &std::fs::File) -> bool {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::System::Pipes::GetNamedPipeServerSessionId;
+    let mut session = u32::MAX;
+    let ok = unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle() as _, &mut session) } != 0;
+    !ok || session == 0
+}
+
+/// Сколько ждать ответа службы: состояние — быстро; запуск движка, сброс соединений — дольше.
+fn timeout_for(req: &Request) -> Duration {
+    match req {
+        Request::Status { .. } => Duration::from_secs(5),
+        _ => Duration::from_secs(20),
+    }
+}
+
+/// Один запрос — одно соединение: запрос строкой JSON, ответ строкой JSON. Служба не ответила вовремя —
+/// ошибка (ожидание прерывается), а не зависшее окно.
 pub fn call(req: &Request) -> anyhow::Result<Response> {
+    let line = serde_json::to_string(req)? + "
+";
+    let limit = timeout_for(req);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let _ = tx.send(exchange(&line));
+    });
+    match rx.recv_timeout(limit) {
+        Ok(r) => r,
+        Err(_) => {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::System::IO::CancelSynchronousIo;
+            unsafe { CancelSynchronousIo(worker.as_raw_handle() as _) };
+            anyhow::bail!("служба не ответила за {} с", limit.as_secs())
+        }
+    }
+}
+
+fn exchange(line: &str) -> anyhow::Result<Response> {
     let mut last = None;
     for _ in 0..20 {
         match open_pipe(PIPE) {
             Ok(mut pipe) => {
-                let mut line = serde_json::to_string(req)?;
-                line.push('\n');
+                if !server_is_service(&pipe) {
+                    anyhow::bail!("канал Tube DPI создан не службой");
+                }
                 pipe.write_all(line.as_bytes())?;
                 let mut reader = BufReader::new(pipe);
                 let mut answer = String::new();
@@ -152,10 +204,10 @@ fn engine_dir() -> PathBuf {
 
 impl Service {
     fn status(&self, since: u64) -> Status {
-        let (running, pid, strategy) = {
+        let (running, pid, strategy, bundle) = {
             let mut e = self.engine.lock().unwrap();
             let running = e.is_running();
-            (running, e.pid(), e.strategy.clone())
+            (running, e.pid(), e.strategy.clone(), if running { e.bundle() } else { Vec::new() })
         };
         let seq = crate::engine::log_seq();
         let lines = if since >= seq {
@@ -172,6 +224,7 @@ impl Service {
             strategy,
             seq,
             lines,
+            bundle,
             updating: self.updating.lock().unwrap().clone(),
         }
     }
@@ -179,11 +232,22 @@ impl Service {
     fn handle(self: &Arc<Self>, req: Request) -> Response {
         match req {
             Request::Status { since } => Response { ok: true, status: Some(self.status(since)), ..Default::default() },
-            Request::Start { id, options } => {
+            Request::Start { id, options, prefer } => {
                 if !self.strategies.contains(&id) {
                     return Response::err(format!("нет стратегии {id}"));
                 }
-                match self.engine.lock().unwrap().start_local(&self.paths, &id, &options) {
+                // Списки пользователя могли удалить — без них winws2 не запустится ни с одной стратегией.
+                strategies::ensure_user_lists(&self.paths);
+                match self.engine.lock().unwrap().start_local(&self.paths, &id, &options, &prefer) {
+                    Ok(()) => Response::ok(),
+                    Err(e) => Response::err(e),
+                }
+            }
+            Request::Switch { id } => {
+                if !self.strategies.contains(&id) {
+                    return Response::err(format!("нет стратегии {id}"));
+                }
+                match self.engine.lock().unwrap().switch(&self.paths, &id) {
                     Ok(()) => Response::ok(),
                     Err(e) => Response::err(e),
                 }
@@ -271,17 +335,38 @@ async fn serve(svc: Arc<Service>, stop: tokio::sync::watch::Receiver<bool>, name
         ServerOptions::new()
             .first_pipe_instance(first)
             .reject_remote_clients(true)
+            .max_instances(32)
             .create_with_security_attributes_raw(name, sa_addr as *mut std::ffi::c_void)
     };
+    // Первый экземпляр не создался (имя занято чужим процессом) — ошибка: служба остановится с кодом
+    // ошибки, и Windows перезапустит её через 5 с.
     let mut server = create(true)?;
     let mut stop = stop;
     loop {
         tokio::select! {
-            r = server.connect() => r?,
+            r = server.connect() => {
+                if let Err(e) = r {
+                    // Сбой одного соединения не останавливает службу: новый экземпляр канала вместо прежнего.
+                    slog(&svc.log, format!("канал: {e}"));
+                    server = loop {
+                        match create(false) {
+                            Ok(s) => break s,
+                            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                        }
+                    };
+                    continue;
+                }
+            }
             _ = stop.changed() => return Ok(()),
         }
         let client = server;
-        server = create(false)?;
+        // Все 32 экземпляра заняты — подождать, пока освободятся, а не завершать службу.
+        server = loop {
+            match create(false) {
+                Ok(s) => break s,
+                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+            }
+        };
         let svc = svc.clone();
         tokio::spawn(async move {
             let (read, mut write) = tokio::io::split(client);
@@ -316,12 +401,20 @@ fn new_service() -> Arc<Service> {
 }
 
 /// Работа службы до команды остановки: подготовка системы и канал.
-fn run_service(stop: tokio::sync::watch::Receiver<bool>) {
+fn run_service(stop: tokio::sync::watch::Receiver<bool>) -> bool {
     // Тот же криптопровайдер rustls, что у программы: служба сама скачивает обновления с GitHub.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // Журнал службы — ещё и в файл рядом с движком (читать могут все, писать — только служба): его кладёт
+    // в «Отчёт о проблеме» программа пользователя, туда же попадает паника службы.
+    crate::engine::set_log_file(&engine_dir().join("service.log"));
     let svc = new_service();
     slog(&svc.log, format!("служба Tube DPI {} запущена", env!("CARGO_PKG_VERSION")));
+    // Драйвер WinDivert остался загруженным, а его файла уже нет (удалили, обновили папку) — с таким не
+    // запускается Easy Anti-Cheat, и новый winws2 не откроет фильтр.
+    if crate::system::stop_orphan_windivert() {
+        slog(&svc.log, "драйвер WinDivert без файла — остановлен");
+    }
     crate::system::enable_tcp_timestamps();
     crate::system::remove_old_webview_dir();
     // Файлы прошлого обновления (установщик, помощник) — через минуту, когда помощник точно закончил.
@@ -331,8 +424,12 @@ fn run_service(stop: tokio::sync::watch::Receiver<bool>) {
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     let svc2 = svc.clone();
-    let _ = rt.block_on(serve(svc2, stop, PIPE));
+    let res = rt.block_on(serve(svc2, stop, PIPE));
+    if let Err(e) = &res {
+        slog(&svc.log, format!("канал службы не создан: {e}"));
+    }
     svc.engine.lock().unwrap().stop();
+    res.is_ok()
 }
 
 // ---------- Диспетчер служб ----------
@@ -357,18 +454,18 @@ fn service_main(_args: Vec<std::ffi::OsString>) {
         _ => ServiceControlHandlerResult::NotImplemented,
     };
     let Ok(handle) = service_control_handler::register(SERVICE_NAME, handler) else { return };
-    let status = |state, accept| ServiceStatus {
+    let status = |state, accept, code: u32| ServiceStatus {
         service_type: ServiceType::OWN_PROCESS,
         current_state: state,
         controls_accepted: accept,
-        exit_code: ServiceExitCode::Win32(0),
+        exit_code: if code == 0 { ServiceExitCode::Win32(0) } else { ServiceExitCode::ServiceSpecific(code) },
         checkpoint: 0,
         wait_hint: Duration::from_secs(5),
         process_id: None,
     };
-    let _ = handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN));
-    run_service(rx);
-    let _ = handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty()));
+    let _ = handle.set_service_status(status(ServiceState::Running, ServiceControlAccept::STOP | ServiceControlAccept::SHUTDOWN, 0));
+    let ok = run_service(rx);
+    let _ = handle.set_service_status(status(ServiceState::Stopped, ServiceControlAccept::empty(), if ok { 0 } else { 1 }));
 }
 
 // ---------- Установка и удаление (из установщика, с правами администратора) ----------
@@ -413,6 +510,8 @@ pub fn install() -> anyhow::Result<()> {
         command: None,
         actions: Some(vec![restart.clone(), restart.clone(), restart]),
     });
+    // Служба, остановившаяся с кодом ошибки (канал не создался), тоже перезапускается.
+    let _ = service.set_failure_actions_on_non_crash_failures(true);
     // Автозапуск до 1.1 — задача планировщика от имени администратора; теперь — HKLM\…\Run.
     let had_task = crate::system::delete_task(OLD_TASK);
     if had_task {
@@ -447,6 +546,18 @@ pub fn stop() {
         if let Ok(s) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP) {
             stop_and_wait(&s);
         }
+    }
+}
+
+/// Запустить службу, если она не работает (помощник обновления — в конце, как бы ни прошла установка:
+/// иначе после неудачного обновления обход остался бы выключен до перезагрузки).
+pub fn start_if_stopped() {
+    use windows_service::service::{ServiceAccess, ServiceState};
+    use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return };
+    let Ok(s) = manager.open_service(SERVICE_NAME, ServiceAccess::QUERY_STATUS | ServiceAccess::START) else { return };
+    if s.query_status().is_ok_and(|st| st.current_state == ServiceState::Stopped) {
+        let _ = s.start::<&str>(&[]);
     }
 }
 
@@ -489,7 +600,7 @@ mod tests {
 
     #[test]
     fn request_roundtrip() {
-        let req = Request::Start { id: "general (ALT2)".into(), options: Options::default() };
+        let req = Request::Start { id: "general (ALT2)".into(), options: Options::default(), prefer: vec![] };
         let json = serde_json::to_string(&req).unwrap();
         assert!(json.contains("\"cmd\":\"start\""));
         let back: Request = serde_json::from_str(&json).unwrap();
@@ -523,7 +634,7 @@ mod tests {
         };
         let st = ask(&Request::Status { since: 0 });
         assert!(st.ok && st.status.is_some_and(|s| !s.running && s.version == env!("CARGO_PKG_VERSION")));
-        let bad = ask(&Request::Start { id: "../../evil".into(), options: Options::default() });
+        let bad = ask(&Request::Start { id: "../../evil".into(), options: Options::default(), prefer: vec![] });
         assert!(!bad.ok);
         let _ = tx.send(true);
     }

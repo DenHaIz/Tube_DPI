@@ -11,6 +11,7 @@ mod tgproxy;
 mod service;
 mod tray;
 mod update;
+mod report;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -126,8 +127,11 @@ impl App {
         if !self.known(id) {
             anyhow::bail!("нет стратегии {id}");
         }
-        let opts = self.settings.lock().unwrap().options.clone();
-        self.engine.lock().unwrap().start(&self.paths, id, &opts)
+        let (opts, prefer) = {
+            let s = self.settings.lock().unwrap();
+            (s.options.clone(), s.good.clone())
+        };
+        self.engine.lock().unwrap().start(&self.paths, id, &opts, &prefer)
     }
 
     /// Запуск из подбора: отмена проверяется под той же блокировкой движка, что и ручной выбор,
@@ -136,11 +140,12 @@ impl App {
         if !self.known(id) {
             anyhow::bail!("нет стратегии {id}");
         }
+        let prefer = self.settings.lock().unwrap().good.clone();
         let mut engine = self.engine.lock().unwrap();
         if self.cancel.load(Ordering::Relaxed) {
             return Ok(false);
         }
-        engine.start(&self.paths, id, opts)?;
+        engine.start(&self.paths, id, opts, &prefer)?;
         Ok(true)
     }
 
@@ -150,7 +155,10 @@ impl App {
             let s = self.settings.lock().unwrap();
             (s.enabled, s.strategy.clone())
         };
-        let opts = self.settings.lock().unwrap().options.clone();
+        let (opts, prefer) = {
+            let s = self.settings.lock().unwrap();
+            (s.options.clone(), s.good.clone())
+        };
         let mut engine = self.engine.lock().unwrap();
         if !enabled {
             engine.stop();
@@ -161,7 +169,7 @@ impl App {
         }
         match selected.filter(|id| self.known(id)) {
             Some(id) => {
-                if engine.start(&self.paths, &id, &opts).is_err() {
+                if engine.start(&self.paths, &id, &opts, &prefer).is_err() {
                     engine.stop();
                 }
             }
@@ -302,7 +310,7 @@ fn apply_theme(app: &AppHandle, st: &App, dark: bool) {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn get_state(app: AppHandle, st: AppState) -> StateDto {
     let running = st.running();
     let settings = st.settings.lock().unwrap().clone();
@@ -458,18 +466,69 @@ async fn install_update(app: AppHandle, st: AppState<'_>) -> Result<(), String> 
     install_or_open_update(&app, &st).await
 }
 
-/// Установленная версия обновляется сама; портативная — открывается страница релиза.
+/// Обновление по одной кнопке. Через службу — без окон; без службы (портативная версия, служба не отвечает) —
+/// скачивается само, одно окно UAC, тихая установка и запуск новой версии. Только если GitHub не дал
+/// контрольную сумму — открывается страница релиза: непроверенный файл не ставим.
 async fn install_or_open_update(app: &AppHandle, st: &Arc<App>) -> Result<(), String> {
     let (url, verified) = match st.update.lock().unwrap().as_ref() {
         Some(u) => (u.url.clone(), u.sha256.is_some()),
         None => return Err("обновлений нет".into()),
     };
-    // Портативная версия или GitHub не дал контрольную сумму — без проверки не ставим, открываем релиз.
-    if !can_self_update() || !verified {
+    if !verified {
         system::open(&url);
         return Ok(());
     }
-    install_update_now(&app, &st).await
+    if can_self_update() {
+        return install_update_now(app, st).await;
+    }
+    install_update_user(app, st).await
+}
+
+async fn install_update_user(app: &AppHandle, st: &Arc<App>) -> Result<(), String> {
+    let info = st.update.lock().unwrap().clone().ok_or("обновлений нет")?;
+    {
+        let mut u = st.updating.lock().unwrap();
+        if u.is_some() {
+            return Ok(());
+        }
+        *u = Some("Скачиваю…".into());
+    }
+    st.changed();
+    st.log(format!("обновление до {}: скачиваю, установка — после подтверждения в окне Windows", info.version));
+    let _ = tokio::task::spawn_blocking(update::cleanup_user).await;
+    let st2 = st.clone();
+    let shown = std::sync::atomic::AtomicU64::new(u64::MAX);
+    let res = update::download_to(&info, &update::user_update_dir(), move |got, total| {
+        let pct = if total > 0 { got * 100 / total } else { u64::MAX };
+        if total > 0 && shown.swap(pct, Ordering::Relaxed) != pct {
+            *st2.updating.lock().unwrap() = Some(format!("Скачиваю {pct} %"));
+            st2.changed();
+        }
+    })
+    .await;
+    let fail = |e: String| {
+        *st.updating.lock().unwrap() = None;
+        st.changed();
+        Err(e)
+    };
+    let setup = match res {
+        Ok(p) => p,
+        Err(e) => return fail(e.to_string()),
+    };
+    let sha = info.sha256.clone().unwrap_or_default();
+    let minimized = app.get_webview_window("main").is_none_or(|w| !w.is_visible().unwrap_or(false));
+    if let Err(e) = update::run_user_installer(&setup, &sha, minimized) {
+        return fail(e.to_string());
+    }
+    *st.updating.lock().unwrap() = Some("Устанавливаю…".into());
+    st.changed();
+    st.log("обновление: закрываюсь, помощник ставит новую версию (окно Windows попросит разрешение) и запускает её");
+    // Свой winws2 и прокси — остановить: установленная версия запустит свои (через службу).
+    st.cancel.store(true, Ordering::Relaxed);
+    st.stop();
+    tg_stop(st);
+    app.exit(0);
+    Ok(())
 }
 
 static AUTOSTART: AtomicBool = AtomicBool::new(false);
@@ -533,9 +592,33 @@ fn choose_strategy(st: &Arc<App>, id: &str) -> Result<(), String> {
         return Err("нужны права администратора".into());
     }
     if let Some(game) = st.game_lock() {
-        // Из трея ошибка не видна — сообщение и в окне.
-        st.notice(game_text(game));
-        return Err(game_text(game));
+        // Во время игры с античитом winws2 не перезапускается — смена переключателем внутри работающего
+        // (сборка совместимых стратегий, см. strategies::build_switchable). Только вручную: сторож и подбор
+        // во время игры стратегию не меняют.
+        st.cancel.store(true, Ordering::Relaxed);
+        let switched = st.engine.lock().unwrap().switch(&st.paths, id);
+        return match switched {
+            Ok(()) => {
+                st.log(format!("игра ({game}): стратегия сменена без перезапуска — {id}"));
+                {
+                    let mut s = st.settings.lock().unwrap();
+                    s.strategy = Some(id.to_string());
+                    s.enabled = true;
+                }
+                st.save();
+                *st.notice.lock().unwrap() = None;
+                st.changed();
+                spawn_check(st.clone(), 2500);
+                Ok(())
+            }
+            Err(e) => {
+                st.log(format!("смена во время игры: {e}"));
+                // Из трея ошибка не видна — сообщение и в окне.
+                let text = format!("Идёт игра с античитом ({game}): эту стратегию нельзя включить без перезапуска обхода. Выберите её после закрытия игры");
+                st.notice(text.clone());
+                Err(text)
+            }
+        };
     }
     st.cancel.store(true, Ordering::Relaxed);
     st.start(id).map_err(|e| e.to_string())?;
@@ -552,12 +635,12 @@ fn choose_strategy(st: &Arc<App>, id: &str) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_enabled(on: bool, app: AppHandle, st: AppState) -> Result<(), String> {
     set_bypass(&app, st.inner(), on)
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn select_strategy(id: String, st: AppState) -> Result<(), String> {
     choose_strategy(st.inner(), &id)
 }
@@ -627,7 +710,7 @@ async fn run_checks(st: AppState<'_>) -> Result<(), String> {
     Ok(())
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_options(options: Options, st: AppState) -> Result<(), String> {
     if !strategies::ports_ok(&options.game_tcp) || !strategies::ports_ok(&options.game_udp) {
         return Err("Порты — только цифры, запятые и дефисы, например 1024-65535".into());
@@ -637,7 +720,16 @@ fn set_options(options: Options, st: AppState) -> Result<(), String> {
     restart_current(st.inner())
 }
 
+/// Настройки сменили во время игры с античитом — применить после её закрытия (сторож).
+static RESTART_AFTER_GAME: AtomicBool = AtomicBool::new(false);
+
 fn restart_current(st: &Arc<App>) -> Result<(), String> {
+    // Во время игры с античитом перезапуск выключил бы обход до её конца — настройки применятся после игры.
+    if let Some(game) = st.game_lock() {
+        RESTART_AFTER_GAME.store(true, Ordering::Relaxed);
+        st.notice(format!("Идёт игра с античитом ({game}): настройки обхода применятся после её закрытия"));
+        return Ok(());
+    }
     let current = st.engine.lock().unwrap().strategy.clone();
     if let Some(id) = current {
         st.start(&id).map_err(|e| e.to_string())?;
@@ -657,7 +749,7 @@ fn apply_ipset(st: &App, mode: IpsetMode) -> anyhow::Result<()> {
     }
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 fn set_ipset(mode: IpsetMode, st: AppState) -> Result<(), String> {
     apply_ipset(&st, mode).map_err(|e| e.to_string())?;
     *st.ipset.lock().unwrap() = strategies::ipset_mode(&st.paths);
@@ -778,7 +870,14 @@ fn open_list(name: String, st: AppState) -> Result<(), String> {
         return Err("нет такого списка".into());
     }
     strategies::ensure_user_lists(&st.paths);
-    system::open_in_notepad(&st.paths.lists.join(name));
+    let file = st.paths.lists.join(name);
+    if ADMIN.load(Ordering::Relaxed) {
+        // С правами администратора Блокнот тоже был бы с правами, и его окно «Открыть» дало бы их пользователю
+        // за компьютером. Через проводник файл открывается обычной программой без прав.
+        system::open_file_as_user(&file);
+    } else {
+        system::open_in_notepad(&file);
+    }
     Ok(())
 }
 
@@ -789,6 +888,22 @@ fn open_url(url: String) -> Result<(), String> {
     }
     system::open(&url);
     Ok(())
+}
+
+/// «Отчёт о проблеме»: файл на рабочем столе (показывается в проводнике) и тот же текст — для буфера обмена.
+#[tauri::command]
+async fn make_report(app: AppHandle, st: AppState<'_>) -> Result<(String, String), String> {
+    let st = st.inner().clone();
+    let version = app.package_info().version.to_string();
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tokio::task::spawn_blocking(move || {
+        let text = report::build(&st, &version);
+        let path = report::save(&text, &dir)?;
+        st.log(format!("отчёт о проблеме сохранён: {}", path.display()));
+        Ok((path.display().to_string(), text))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -831,6 +946,80 @@ fn spawn_pick(app: AppHandle, st: Arc<App>) {
 }
 
 /// Стратегия рабочая, только если открывается всё: YouTube, превью, видео и вход в Discord.
+/// Обход сломался во время игры с античитом: перебрать стратегии работающей сборки переключателем — без
+/// перезапуска winws2 (его античит не дал бы открыть заново). Сначала рабочие в этой сети (они первые в
+/// сборке). Нашлась — остаётся; нет — лучшая из неполных или прежняя. false — сборки нет или ничего не помогло.
+async fn game_switch_pick(st: &Arc<App>, game: &str) -> bool {
+    let st2 = st.clone();
+    let (bundle, current) = tokio::task::spawn_blocking(move || {
+        let mut e = st2.engine.lock().unwrap();
+        (e.bundle(), e.strategy.clone())
+    })
+    .await
+    .unwrap_or_default();
+    let Some(current) = current else { return false };
+    if bundle.len() < 2 {
+        return false;
+    }
+    let order: Vec<String> = bundle.iter().filter(|id| **id != current).cloned().collect();
+    st.cancel.store(false, Ordering::Relaxed);
+    st.log(format!("игра ({game}): обход не работает — смена внутри сборки без перезапуска"));
+    let total = order.len();
+    let mut best: Option<(String, (usize, usize, u64))> = None;
+    let mut found: Option<String> = None;
+    for (i, id) in order.iter().enumerate() {
+        if st.cancel.load(Ordering::Relaxed) || system::anticheat().is_none() {
+            break;
+        }
+        *st.picking.lock().unwrap() = Some(Progress { index: i + 1, total, current: id.clone() });
+        st.changed();
+        let (st2, id2) = (st.clone(), id.clone());
+        let ok = tokio::task::spawn_blocking(move || st2.engine.lock().unwrap().switch(&st2.paths, &id2)).await;
+        if !matches!(ok, Ok(Ok(()))) {
+            continue;
+        }
+        // Переключатель читает номер раз в секунду; уже открытые соединения доживают со старой стратегией.
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        let generation = st.generation();
+        let res = checks_fresh(st).await;
+        st.record(generation, res.clone());
+        let sc = checks::score(&res);
+        st.log(format!("  {} — {}/{}", title(id), sc.0, res.len()));
+        if passed(&res) {
+            found = Some(id.clone());
+            break;
+        }
+        let key = (res.iter().any(|c| c.id == "youtube" && c.ok) as usize, sc.0, sc.1);
+        if best.as_ref().is_none_or(|(_, b)| (key.0, key.1) > (b.0, b.1) || ((key.0, key.1) == (b.0, b.1) && key.2 < b.2)) {
+            best = Some((id.clone(), key));
+        }
+    }
+    *st.picking.lock().unwrap() = None;
+    st.changed();
+    // Пользователь сам выбрал стратегию, пока шёл перебор, — её не трогать.
+    if st.cancel.load(Ordering::Relaxed) {
+        return true;
+    }
+    let keep = found.clone().or_else(|| best.filter(|(_, k)| k.1 > 0).map(|(id, _)| id)).unwrap_or(current.clone());
+    let (st2, keep2) = (st.clone(), keep.clone());
+    let _ = tokio::task::spawn_blocking(move || st2.engine.lock().unwrap().switch(&st2.paths, &keep2)).await;
+    {
+        let mut s = st.settings.lock().unwrap();
+        s.strategy = Some(keep.clone());
+        if found.is_some() {
+            s.mark_good(&keep);
+        }
+    }
+    st.save();
+    match found {
+        Some(id) => {
+            st.notice(format!("Во время игры стратегия сменена на {} без перезапуска обхода", title(&id)));
+            true
+        }
+        None => false,
+    }
+}
+
 fn passed(r: &[CheckResult]) -> bool {
     !r.is_empty() && r.iter().all(|c| c.ok)
 }
@@ -882,6 +1071,9 @@ async fn pick(st: &App) {
     // Режим обхода для видео (YouTube WS) тоже подбирается: в части сетей он рвёт TCP-соединения
     // с googlevideo.com, и тогда видео открывается только без него (проверено на ПК в России).
     let mut opts = st.settings.lock().unwrap().options.clone();
+    // Кандидаты проверяются по одному (без сборки с переключателем): так быстрее и проверяется сама стратегия.
+    let switch_after = opts.game_switch;
+    opts.game_switch = false;
 
     for (i, id) in order.iter().enumerate() {
         *st.picking.lock().unwrap() = Some(Progress { index: i + 1, total, current: id.clone() });
@@ -975,6 +1167,10 @@ async fn pick(st: &App) {
                 };
                 st.save();
                 st.pick_full.store(true, Ordering::Relaxed);
+                // Найденная — со сборкой для смены во время игр (выбранная в ней работает так же, первой).
+                if switch_after && !st.cancel.load(Ordering::Relaxed) {
+                    let _ = st.start(id);
+                }
                 if ws_changed {
                     st.notice(format!("Работает: {} (обход для видео — {})", title(id), ws_title(opts.youtube_ws)));
                 } else {
@@ -1042,8 +1238,13 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
     const TICK: Duration = Duration::from_secs(15);
     const HEALTHY_EVERY: Duration = Duration::from_secs(180);
     const RETRY_AFTER: Duration = Duration::from_secs(20);
-    // Прошлый подбор не нашёл полностью рабочей стратегии — следующий не раньше чем через 10 минут.
+    // Прошлый подбор не нашёл полностью рабочей стратегии — следующий не раньше чем через 10 минут, после
+    // каждого такого же — вдвое позже (до часа): подбор по кругу нагружает ПК и может разозлить ТСПУ.
     const REPICK_BACKOFF: Duration = Duration::from_secs(10 * 60);
+    const REPICK_BACKOFF_MAX: Duration = Duration::from_secs(60 * 60);
+    let mut backoff = REPICK_BACKOFF;
+    // Время по часам Windows: после сна (ноутбук закрыли) шаги идут с большим разрывом.
+    let mut last_wall = std::time::SystemTime::now();
     let now = std::time::Instant::now;
     let mut fails = 0;
     let mut next_check = now() + Duration::from_secs(30);
@@ -1056,6 +1257,18 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
     loop {
         tokio::time::sleep(TICK).await;
         tick += 1;
+        let wall = std::time::SystemTime::now();
+        let gap = wall.duration_since(last_wall).unwrap_or_default();
+        last_wall = wall;
+        if gap > TICK * 4 {
+            // Выход из сна или гибернации: сеть могла смениться, соединения — оборваться. Проверить сразу.
+            st.log(format!("перерыв {} с (сон?) — проверка", gap.as_secs()));
+            fails = 0;
+            last_repick = None;
+            backoff = REPICK_BACKOFF;
+            next_check = now();
+            next_restart = now();
+        }
         // Тема Windows («как в Windows») могла смениться — трей сверится и перекрасится, если нужно.
         if tick % 4 == 0 {
             st.changed();
@@ -1067,7 +1280,14 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
             st.changed();
             match (&game, game_changed) {
                 (Some(g), true) => st.log(format!("игра с античитом ({g}) — обход не перезапускается до её закрытия")),
-                (None, true) => st.log("игра закрыта"),
+                (None, true) => {
+                    st.log("игра закрыта");
+                    if RESTART_AFTER_GAME.swap(false, Ordering::Relaxed) {
+                        st.log("применяю настройки, изменённые во время игры");
+                        let st2 = st.clone();
+                        let _ = tokio::task::spawn_blocking(move || restart_current(&st2)).await;
+                    }
+                }
                 _ => {}
             }
             if vpn_changed {
@@ -1079,6 +1299,7 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
             // Сеть или игра изменились — проверить сразу, без ожидания и паузы переподбора.
             fails = 0;
             last_repick = None;
+            backoff = REPICK_BACKOFF;
             next_check = now();
             next_restart = now();
         }
@@ -1093,7 +1314,19 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
         // winws2 сам завершился (например, драйвер не загрузился) — перезапуск выбранной стратегии,
         // но не поверх другой программы обхода: два WinDivert-обходчика сразу ломают сеть.
         if !st.running() {
-            let Some(id) = selected.filter(|id| st.known(id)) else { continue };
+            let Some(id) = selected.filter(|id| st.known(id)) else {
+                // Обход включён, а стратегия ещё ни разу не выбрана (подбор прервал VPN, другой обходчик или нет
+                // сети) — подобрать, когда помехи уйдут, не чаще паузы переподбора.
+                if vpn.is_none() && game.is_none() && last_repick.is_none_or(|t| t.elapsed() >= backoff) {
+                    let busy = tokio::task::spawn_blocking(|| !system::conflicts(None).is_empty()).await.unwrap_or(true);
+                    if !busy && checks::online().await && st.picking.lock().unwrap().is_none() {
+                        last_repick = Some(now());
+                        st.log("сторож: стратегия не выбрана — подбор");
+                        spawn_pick(app.clone(), st.clone());
+                    }
+                }
+                continue;
+            };
             // Во время игры с античитом запуск не удастся — пробовать раз в минуту, после игры — сразу.
             if now() < next_restart {
                 continue;
@@ -1161,17 +1394,21 @@ async fn watchdog(app: AppHandle, st: Arc<App>) {
         }
         fails = 0;
         if let Some(g) = game {
-            if !repick_after_game {
+            // Во время игры с античитом winws2 не перезапускается: смена внутри работающей сборки (если она
+            // запущена), иначе — подбор после игры.
+            if !game_switch_pick(&st, g).await && !repick_after_game {
                 repick_after_game = true;
                 st.notice(game_text(g));
             }
             next_check = now() + HEALTHY_EVERY;
             continue;
         }
-        if !st.pick_full.load(Ordering::Relaxed) && last_repick.is_some_and(|t| t.elapsed() < REPICK_BACKOFF) {
+        let partial = !st.pick_full.load(Ordering::Relaxed);
+        if partial && last_repick.is_some_and(|t| t.elapsed() < backoff) {
             next_check = now() + HEALTHY_EVERY;
             continue;
         }
+        backoff = if partial && last_repick.is_some() { (backoff * 2).min(REPICK_BACKOFF_MAX) } else { REPICK_BACKOFF };
         last_repick = Some(now());
         if let Some(id) = st.engine.lock().unwrap().strategy.clone() {
             st.settings.lock().unwrap().mark_failed(&id);
@@ -1253,6 +1490,8 @@ fn tg_stop(st: &App) {
 /// Где было окно перед закрытием: при повторном открытии оно встаёт туда же.
 static WINDOW_PLACE: Mutex<Option<(tauri::PhysicalPosition<i32>, tauri::PhysicalSize<u32>)>> = Mutex::new(None);
 static CREATING: AtomicBool = AtomicBool::new(false);
+/// Окно закрыли развёрнутым — открыть так же.
+static WINDOW_MAXIMIZED: AtomicBool = AtomicBool::new(false);
 
 fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     let st = app.state::<Arc<App>>();
@@ -1276,17 +1515,75 @@ fn create_window(app: &AppHandle) -> tauri::Result<tauri::WebviewWindow> {
     let place = *WINDOW_PLACE.lock().unwrap();
     match place {
         Some((pos, size)) => {
-            let _ = window.set_size(size);
+            // Сначала место, потом размер: на мониторе с другим масштабом Windows пересчитает размер при переносе.
             let _ = window.set_position(pos);
+            let _ = window.set_size(size);
+            keep_on_screen(&window);
         }
         None => fit_to_screen(&window),
     }
+    if WINDOW_MAXIMIZED.load(Ordering::Relaxed) {
+        let _ = window.maximize();
+    }
     Ok(window)
+}
+
+/// Окно не создалось (WebView2 ответил ошибкой): убрать остальные переменные WEBVIEW2_* (свой браузер, аргументы,
+/// канал — их задают политики на рабочих ПК) и попробовать ещё раз. Не вышло — сообщение Windows с причиной;
+/// программа остаётся в трее, обход и прокси Telegram работают.
+fn create_window_or_explain(app: &AppHandle) -> Option<tauri::WebviewWindow> {
+    let st = app.state::<Arc<App>>().inner().clone();
+    let err = match create_window(app) {
+        Ok(w) => return Some(w),
+        Err(e) => e.to_string(),
+    };
+    st.log(format!("окно не открылось: {err}"));
+    let forget_window = || {
+        if let Some(w) = app.get_webview_window("main") {
+            let _ = w.destroy();
+        }
+    };
+    let rest: Vec<String> = std::env::vars().map(|(k, _)| k).filter(|k| k.to_uppercase().starts_with("WEBVIEW2_")).collect();
+    let err = if rest.is_empty() {
+        err
+    } else {
+        forget_window();
+        for k in &rest {
+            std::env::remove_var(k);
+        }
+        st.log(format!("ещё раз без {}", rest.join(", ")));
+        match create_window(app) {
+            Ok(w) => return Some(w),
+            Err(e) => {
+                st.log(format!("окно снова не открылось: {e}"));
+                if e.to_string() == err { err } else { format!("{err}
+(повторно: {e})") }
+            }
+        }
+    };
+    forget_window();
+    static SHOWN: AtomicBool = AtomicBool::new(false);
+    if !SHOWN.swap(true, Ordering::Relaxed) {
+        let log = app.path().app_config_dir().map(|d| d.join("tube-dpi.log").display().to_string()).unwrap_or_default();
+        let text = format!(
+            "Окно Tube DPI не открылось: компонент Microsoft Edge WebView2 ответил ошибкой.
+
+{err}
+
+             Обход и прокси Telegram продолжают работать в фоне. Обычно помогает перезагрузка ПК или переустановка              «Microsoft Edge WebView2 Runtime» с сайта Microsoft.
+
+Журнал: {log}"
+        );
+        std::thread::spawn(move || system::message_box("Tube DPI", &text));
+    }
+    None
 }
 
 fn show_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
+        // Пока окно было скрыто, мониторы могли поменяться.
+        keep_on_screen(&w);
         let _ = w.show();
         let _ = w.set_focus();
         return;
@@ -1298,12 +1595,9 @@ fn show_window(app: &AppHandle) {
     }
     let app = app.clone();
     tauri::async_runtime::spawn(async move {
-        match create_window(&app) {
-            Ok(w) => {
-                let _ = w.show();
-                let _ = w.set_focus();
-            }
-            Err(e) => app.state::<Arc<App>>().log(format!("окно не открылось: {e}")),
+        if let Some(w) = create_window_or_explain(&app) {
+            let _ = w.show();
+            let _ = w.set_focus();
         }
         CREATING.store(false, Ordering::Release);
     });
@@ -1328,8 +1622,26 @@ fn trim_later(secs: u64) {
 pub fn run() {
     let args: Vec<String> = std::env::args().collect();
     // Помощник обновления (копия exe в папке update): без окна и Tauri, см. update::apply.
+    // Панику — в журнал, где бы она ни случилась (служба и помощники тоже): консоли нет, иначе следа не останется.
+    std::panic::set_hook(Box::new(|info| {
+        engine::file_log(&format!("сбой программы: {info}"));
+        eprintln!("{info}");
+    }));
     if args.get(1).map(String::as_str) == Some("--apply-update") {
         update::apply(&args[2..]);
+        return;
+    }
+    if args.get(1).map(String::as_str) == Some("--user-update") {
+        update::apply_user(&args[2..]);
+        return;
+    }
+    // Служебное: сменить стратегию в службе без перезапуска winws2 (проверка переключателя без игры).
+    if args.get(1).map(String::as_str) == Some("--pipe-switch") {
+        let id = args.get(2).cloned().unwrap_or_default();
+        match service::command(&service::Request::Switch { id }) {
+            Ok(_) => println!("ok"),
+            Err(e) => println!("ошибка: {e}"),
+        }
         return;
     }
     // Служба и её установка (из установщика, с правами администратора).
@@ -1389,6 +1701,17 @@ pub fn run() {
     let mut remote = false;
     if INSTALLED.load(Ordering::Relaxed) && system::in_program_files() && !no_elevate {
         remote = service::connect();
+        // Служба установлена, но ещё запускается (сразу после установки или обновления, при входе в Windows) —
+        // подождать её, а не просить права на установку заново (в 1.2.0 было второе окно UAC после обновления).
+        if !remote && service::installed() {
+            for _ in 0..40 {
+                std::thread::sleep(Duration::from_millis(500));
+                if service::connect() {
+                    remote = true;
+                    break;
+                }
+            }
+        }
         if !remote {
             let installed = if elevated { service::install().is_ok() } else { system::run_elevated_wait("--install-service") };
             if installed {
@@ -1413,6 +1736,18 @@ pub fn run() {
     // если в сборку попадут сразу ring и aws-lc-rs.
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
+    // WEBVIEW2_USER_DATA_FOLDER (её ставят на ПК в домене, например C:\WebView2Cache) отменяет свою папку
+    // данных WebView2: окно попадает в общую папку, где уже работает чужая программа с другими настройками,
+    // и WebView2 отвечает 0x8007139F — окно не создаётся (1.1.2 на рабочем ПК). Своя папка — всегда своя.
+    report::capture_webview_env();
+    let shared_webview_dir = std::env::var("WEBVIEW2_USER_DATA_FOLDER").ok().filter(|v| !v.trim().is_empty());
+    std::env::remove_var("WEBVIEW2_USER_DATA_FOLDER");
+    // С правами администратора — никаких чужих настроек WebView2 из окружения (свой браузер, аргументы).
+    if elevated {
+        for (k, _) in std::env::vars().filter(|(k, _)| k.to_uppercase().starts_with("WEBVIEW2_")) {
+            std::env::remove_var(k);
+        }
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             // Второй запуск при входе в Windows (--minimized) окно не открывает.
@@ -1437,6 +1772,9 @@ pub fn run() {
                 system::remove_admin_webview_dir();
             }
             st.log(format!("WebView2: {}", system::webview_dir(ADMIN.load(Ordering::Relaxed)).display()));
+            if let Some(v) = &shared_webview_dir {
+                st.log(format!("WEBVIEW2_USER_DATA_FOLDER={v} пропущена: у окна своя папка данных"));
+            }
             app.manage(st.clone());
             if let Some(u) = update::last_update(&app.package_info().version.to_string()) {
                 for line in u.log.lines() {
@@ -1459,6 +1797,10 @@ pub fn run() {
                 // Через службу папку программы убирает служба (у программы нет прав писать туда).
                 if st3.updating.lock().unwrap().is_none() && ADMIN.load(Ordering::Relaxed) && !service::remote() {
                     let _ = tokio::task::spawn_blocking(update::cleanup).await;
+                }
+                // Установщик и помощник обновления без службы — во временной папке пользователя.
+                if st3.updating.lock().unwrap().is_none() {
+                    let _ = tokio::task::spawn_blocking(update::cleanup_user).await;
                 }
             });
 
@@ -1538,9 +1880,14 @@ pub fn run() {
             if minimized {
                 trim_later(20);
             } else {
-                let window = create_window(&handle)?;
-                let _ = window.show();
-                let _ = window.set_focus();
+                // Окно не создалось — программа остаётся в трее (обход работает), а не закрывается молча.
+                match create_window_or_explain(&handle) {
+                    Some(window) => {
+                        let _ = window.show();
+                        let _ = window.set_focus();
+                    }
+                    None => trim_later(20),
+                }
             }
             Ok(())
         })
@@ -1555,8 +1902,11 @@ pub fn run() {
             match event {
             // Крестик закрывает окно в трей (оно выгружается), выход — из меню трея.
             WindowEvent::CloseRequested { .. } => {
-                if let (Ok(pos), Ok(size), Ok(false), Ok(false)) =
-                    (window.outer_position(), window.inner_size(), window.is_minimized(), window.is_maximized())
+                // Развёрнутое окно откроется развёрнутым, а обычный размер — прежний (не на весь экран).
+                let maximized = window.is_maximized().unwrap_or(false);
+                WINDOW_MAXIMIZED.store(maximized, Ordering::Relaxed);
+                if let (Ok(pos), Ok(size), Ok(false), false) =
+                    (window.outer_position(), window.inner_size(), window.is_minimized(), maximized)
                 {
                     *WINDOW_PLACE.lock().unwrap() = Some((pos, size));
                 }
@@ -1567,6 +1917,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             get_state,
+            make_report,
             get_log,
             set_enabled,
             select_strategy,
@@ -1611,13 +1962,43 @@ fn fit_to_screen(window: &tauri::WebviewWindow) {
     let scale = monitor.scale_factor();
     let area = monitor.work_area();
     let (aw, ah) = (area.size.width as f64 / scale, area.size.height as f64 / scale);
-    let Ok(size) = window.outer_size() else { return };
-    let (w, h) = (size.width as f64 / scale, size.height as f64 / scale);
-    let (nw, nh) = (w.min(aw - 24.0), h.min(ah - 24.0));
+    let (Ok(outer), Ok(inner)) = (window.outer_size(), window.inner_size()) else { return };
+    // set_size задаёт размер без рамки и заголовка — их тоже нужно уместить в рабочую область.
+    let (fw, fh) = ((outer.width.saturating_sub(inner.width)) as f64 / scale, (outer.height.saturating_sub(inner.height)) as f64 / scale);
+    let (w, h) = (inner.width as f64 / scale, inner.height as f64 / scale);
+    let (nw, nh) = (w.min(aw - fw - 24.0), h.min(ah - fh - 24.0));
     if nw < w || nh < h {
-        let _ = window.set_size(tauri::LogicalSize::new(nw.max(420.0), nh.max(480.0)));
+        let _ = window.set_size(tauri::LogicalSize::new(nw.max(MIN_WIDTH), nh.max(MIN_HEIGHT)));
     }
     let _ = window.center();
+}
+
+/// Наименьший размер окна — как в tauri.conf.json.
+const MIN_WIDTH: f64 = 420.0;
+const MIN_HEIGHT: f64 = 520.0;
+
+/// Окно целиком на экране: монитор, где оно было, могли отключить, разрешение — уменьшить. Тогда — на монитор
+/// под серединой окна (нет такого — основной), с размером не больше рабочей области.
+fn keep_on_screen(window: &tauri::WebviewWindow) {
+    let (Ok(pos), Ok(size)) = (window.outer_position(), window.outer_size()) else { return };
+    let (cx, cy) = (pos.x as f64 + size.width as f64 / 2.0, pos.y as f64 + size.height as f64 / 2.0);
+    let monitor = window.monitor_from_point(cx, cy).ok().flatten().or_else(|| window.primary_monitor().ok().flatten());
+    let Some(m) = monitor else { return };
+    let area = m.work_area();
+    let (ax, ay, aw, ah) = (area.position.x as f64, area.position.y as f64, area.size.width as f64, area.size.height as f64);
+    let (mut w, mut h) = (size.width as f64, size.height as f64);
+    if w > aw || h > ah {
+        let inner = window.inner_size().unwrap_or(size);
+        let (fw, fh) = ((size.width.saturating_sub(inner.width)) as f64, (size.height.saturating_sub(inner.height)) as f64);
+        w = w.min(aw);
+        h = h.min(ah);
+        let _ = window.set_size(tauri::PhysicalSize::new((w - fw).max(1.0) as u32, (h - fh).max(1.0) as u32));
+    }
+    let x = (pos.x as f64).clamp(ax, (ax + aw - w).max(ax));
+    let y = (pos.y as f64).clamp(ay, (ay + ah - h).max(ay));
+    if x != pos.x as f64 || y != pos.y as f64 {
+        let _ = window.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    }
 }
 
 /// Папка движка: рядом с exe (установка и портативная версия), при разработке — TubeDPI/engine.

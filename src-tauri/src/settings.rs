@@ -93,11 +93,19 @@ impl Settings {
         if let Some(dir) = path.parent() {
             let _ = std::fs::create_dir_all(dir);
         }
+        // Во временный файл, на диск (sync), затем замена: при выключении питания остаётся прежний файл целиком,
+        // а не обрезанный (обрезанный сбрасывался к настройкам по умолчанию — с новым секретом прокси Telegram).
+        use std::io::Write;
         let tmp = path.with_extension("json.tmp");
-        if let Ok(json) = serde_json::to_string_pretty(self) {
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, path);
-            }
+        let Ok(json) = serde_json::to_string_pretty(self) else { return };
+        let written = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(json.as_bytes())?;
+            f.sync_all()
+        });
+        if written.is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 

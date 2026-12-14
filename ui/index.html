@@ -146,6 +146,8 @@
           <div class="segmented" id="game" aria-label="Игры">
             <button data-v="disabled">Выкл</button><button data-v="all">TCP и UDP</button><button data-v="tcp">TCP</button><button data-v="udp">UDP</button>
           </div></div>
+        <div class="row" title="Во время игр с античитом обход нельзя перезапустить. Если настройка включена, стратегия меняется без перезапуска: сама, когда обход перестал работать, или вручную"><span class="row-title">Смена стратегии во время игр</span>
+          <button class="switch" role="switch" id="game-switch" aria-label="Смена стратегии во время игр"><span class="switch-knob"></span></button></div>
         <div class="row row-stack"><span class="row-title">Обход по IP-адресам</span>
           <div class="segmented" id="ipset" aria-label="Обход по IP-адресам">
             <button data-v="none">Выкл</button><button data-v="loaded">По списку</button><button data-v="any">Все адреса</button>
@@ -183,7 +185,7 @@
   <div class="parking" hidden>
     <div class="log-wrap" id="log-wrap">
       <pre class="log" id="log"></pre>
-      <div class="actions"><button class="btn" id="log-copy">Скопировать журнал</button></div>
+      <div class="actions"><button class="btn" id="log-copy">Скопировать журнал</button><button class="btn" id="report" title="Журнал, настройки и сведения о системе — в файл на рабочем столе и в буфер обмена">Отчёт о проблеме</button></div>
     </div>
   </div>
 

@@ -59,7 +59,7 @@ const SERVICES: [&str; 3] = ["zapret", "GoodbyeDPI", "winws1"];
 
 /// Служба работает. Через диспетчер служб напрямую: без запуска sc.exe (поиск чужих обходчиков идёт
 /// раз в 30 с, пока открыто окно, и в стороже).
-fn service_running(name: &str) -> bool {
+pub fn service_running(name: &str) -> bool {
     use windows_service::service::{ServiceAccess, ServiceState};
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
     let Ok(manager) = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT) else { return false };
@@ -90,15 +90,34 @@ pub fn stop_conflicts(own_pid: Option<u32>) {
             ok("sc", &["stop", s]);
         }
     }
-    if let Some(list) = run("tasklist", &["/FO", "CSV", "/NH"]) {
-        for line in list.lines() {
-            let cols: Vec<&str> = line.split("\",\"").map(|c| c.trim_matches('"')).collect();
-            if cols.len() >= 2 && PROCESSES.contains(&cols[0].to_lowercase().as_str()) {
-                if cols[1].parse::<u32>().ok() != own_pid {
-                    ok("taskkill", &["/F", "/PID", cols[1]]);
-                }
+    for (pid, name) in process_list() {
+        if PROCESSES.contains(&name.as_str()) && Some(pid) != own_pid {
+            kill_if_named(pid, &name);
+        }
+    }
+}
+
+/// Завершить процесс, только если по тому же дескриптору это всё ещё процесс с этим именем: номер мог
+/// достаться другой программе между поиском и завершением (служба работает от имени системы).
+fn kill_if_named(pid: u32, name: &str) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
+    };
+    unsafe {
+        let h = OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return;
+        }
+        let mut buf = vec![0u16; 1024];
+        let mut len = buf.len() as u32;
+        if QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) != 0 {
+            let path = String::from_utf16_lossy(&buf[..len as usize]).to_lowercase();
+            if path.rsplit(['\\', '/']).next() == Some(name) {
+                TerminateProcess(h, 1);
             }
         }
+        CloseHandle(h);
     }
 }
 
@@ -226,7 +245,9 @@ pub fn allow_users_edit(lists: &Path) {
         let file = lists.join(name);
         if file.is_file() {
             // *S-1-5-32-545 — группа «Пользователи» на любом языке Windows.
-            ok("icacls", &[&file.display().to_string(), "/grant", "*S-1-5-32-545:M"]);
+            // Чтение и запись, но не удаление (было «изменение»): удалённый список ломал бы запуск всем.
+            // /grant:r заменяет прежнее разрешение группы, а не добавляет к нему.
+            ok("icacls", &[&file.display().to_string(), "/grant:r", "*S-1-5-32-545:(R,W)"]);
         }
     }
 }
@@ -309,6 +330,29 @@ pub fn in_program_files() -> bool {
         s
     };
     !dir.is_empty() && exe.starts_with(&(dir.to_lowercase().trim_end_matches('\\').to_string() + "\\"))
+}
+
+/// Сообщение Windows (без окна программы: WebView2 не запустился). Ждёт, пока его закроют.
+pub fn message_box(title: &str, text: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONWARNING, MB_OK, MB_SETFOREGROUND};
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (t, m) = (wide(title), wide(text));
+    unsafe { MessageBoxW(std::ptr::null_mut(), m.as_ptr(), t.as_ptr(), MB_OK | MB_ICONWARNING | MB_SETFOREGROUND) };
+}
+
+/// Открыть папку файла в проводнике и выделить сам файл.
+pub fn show_in_explorer(path: &Path) {
+    let p = path.display().to_string();
+    if p.chars().any(|c| c.is_control() || c == '"') {
+        return;
+    }
+    let _ = Command::new(sys_exe("explorer.exe")).raw_arg(format!("/select,\"{p}\"")).spawn();
+}
+
+/// Открыть файл программой по умолчанию от имени пользователя за компьютером (explorer.exe передаёт запуск
+/// уже работающей оболочке без прав).
+pub fn open_file_as_user(path: &Path) {
+    let _ = Command::new(sys_exe("explorer.exe")).arg(path).spawn();
 }
 
 pub fn open_in_notepad(path: &Path) {
@@ -508,7 +552,7 @@ pub fn reg_delete_value(root: isize, key: &str, value: &str) {
     unsafe { RegDeleteKeyValueW(root as HKEY, k.as_ptr(), v.as_ptr()) };
 }
 
-fn reg_dword(root: isize, key: &str, value: &str) -> Option<u32> {
+pub fn reg_dword(root: isize, key: &str, value: &str) -> Option<u32> {
     use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY, RRF_RT_REG_DWORD};
     let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
     let (k, v) = (wide(key), wide(value));
@@ -854,6 +898,22 @@ pub fn stop_windivert() {
     ok("sc", &["stop", "WinDivert"]);
 }
 
+/// Драйвер WinDivert загружен, а файла драйвера по его пути нет — остановить (только такой: работающий
+/// WinDivert другой программы не трогаем). true — был такой и остановлен.
+pub fn stop_orphan_windivert() -> bool {
+    if !service_running("WinDivert") {
+        return false;
+    }
+    let key = r"SYSTEM\CurrentControlSet\Services\WinDivert";
+    let Some(image) = reg_string(HKEY_LOCAL_MACHINE_ROOT, key, "ImagePath") else { return false };
+    let path = image.trim().trim_matches('"').trim_start_matches(r"\??\").to_string();
+    if path.is_empty() || Path::new(&path).exists() {
+        return false;
+    }
+    stop_windivert();
+    true
+}
+
 // ---------- Сброс зависших соединений ----------
 
 /// Программы, которым мешают старые соединения: Discord целиком, браузеры — только к адресам YouTube и Discord.
@@ -906,13 +966,15 @@ pub fn reset_connections(video_host: Option<&str>) -> usize {
     if size == 0 {
         return 0;
     }
-    let mut buf = vec![0u8; size as usize + 4096];
-    size = buf.len() as u32;
+    // Буфер из u32: строки таблицы выровнены по 4 байта (из Vec<u8> выравнивание не гарантировано).
+    let mut buf = vec![0u32; (size as usize + 4096) / 4 + 1];
+    size = (buf.len() * 4) as u32;
     if unsafe { GetExtendedTcpTable(buf.as_mut_ptr() as *mut _, &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_ALL, 0) } != 0 {
         return 0;
     }
-    let count = u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(4) as *const MIB_TCPROW_OWNER_PID, count) };
+    let row = std::mem::size_of::<MIB_TCPROW_OWNER_PID>();
+    let count = (buf[0] as usize).min((buf.len() * 4 - 4) / row);
+    let rows = unsafe { std::slice::from_raw_parts(buf.as_ptr().add(1) as *const MIB_TCPROW_OWNER_PID, count) };
     let mut names: std::collections::HashMap<u32, String> = std::collections::HashMap::new();
     let mut n = 0;
     for r in rows {

@@ -32,7 +32,9 @@ function render() {
 
   check($('bypass'), v.enabled)
   $('bypass').disabled = !v.elevated
+  // Подсказка справа сжимается с многоточием (tray.css) — полное имя стратегии во всплывающей подсказке.
   $('bypass-hint').textContent = v.enabled && !v.picking ? v.strategy : ''
+  $('bypass-hint').title = $('bypass-hint').textContent
 
   check($('tg'), v.tg)
   $('tg-hint').textContent = v.tg && !v.tg_running ? 'запуск…' : ''

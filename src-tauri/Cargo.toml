@@ -1,6 +1,6 @@
 [package]
 name = "tube-dpi"
-version = "1.1.2"
+version = "1.2.0"
 description = "Tube DPI — обход блокировок YouTube, Discord и Telegram для Windows"
 authors = ["DenHaIz"]
 license = "MIT"
@@ -49,6 +49,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_DataExchange",
     "Win32_System_RemoteDesktop",
     "Win32_System_Environment",
+    "Win32_System_Pipes",
+    "Win32_System_IO",
 ] }
 
 [profile.release]

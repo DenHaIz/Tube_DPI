@@ -192,6 +192,12 @@ async fn fetch(url: &str, progress: &impl Fn(u64, u64)) -> anyhow::Result<Vec<u8
 
 /// Скачивает установщик (GitHub или зеркало) и сверяет SHA-256 (без неё не ставит). Возвращает путь к файлу.
 pub async fn download(info: &UpdateInfo, progress: impl Fn(u64, u64)) -> anyhow::Result<PathBuf> {
+    let dir = update_dir().ok_or_else(|| anyhow::anyhow!("нет папки программы"))?;
+    download_to(info, &dir, progress).await
+}
+
+/// Скачать установщик в `dir` и сверить с SHA-256 из API GitHub.
+pub async fn download_to(info: &UpdateInfo, dir: &Path, progress: impl Fn(u64, u64)) -> anyhow::Result<PathBuf> {
     let want = info.sha256.clone().ok_or_else(|| anyhow::anyhow!("GitHub не сообщил контрольную сумму"))?;
     if !tag_ok(&info.version) {
         anyhow::bail!("непонятная версия");
@@ -210,8 +216,7 @@ pub async fn download(info: &UpdateInfo, progress: impl Fn(u64, u64)) -> anyhow:
         }
     }
     let data = data.ok_or(last)?;
-    let dir = update_dir().ok_or_else(|| anyhow::anyhow!("нет папки программы"))?;
-    tokio::fs::create_dir_all(&dir).await?;
+    tokio::fs::create_dir_all(dir).await?;
     let path = dir.join(format!("TubeDPI-{}-setup.exe", info.version));
     tokio::fs::write(&path, &data).await?;
     Ok(path)
@@ -240,6 +245,146 @@ pub fn run_installer(setup: &Path, version: &str, minimized: bool) -> anyhow::Re
         cmd.creation_flags(NO_WINDOW_DETACHED).spawn()?;
     }
     Ok(())
+}
+
+// ---------- Обновление без службы (портативная версия, служба не отвечает) ----------
+
+/// Папка пользователя для установщика и помощника, когда писать в папку программы нельзя.
+pub fn user_update_dir() -> PathBuf {
+    std::env::temp_dir().join("TubeDPI-update")
+}
+
+/// Убрать папку прошлого такого обновления.
+pub fn cleanup_user() {
+    let dir = user_update_dir();
+    if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir()) {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+/// Помощник (копия exe рядом с установщиком, `--user-update`): ждёт закрытия программы, просит права
+/// (одно окно UAC), ставит обновление тихо и запускает установленную версию; отказались или не встало —
+/// снова прежнюю. Программа после вызова должна сразу завершиться.
+pub fn run_user_installer(setup: &Path, sha256: &str, minimized: bool) -> anyhow::Result<()> {
+    use std::os::windows::process::CommandExt;
+    let exe = std::env::current_exe()?;
+    let dir = setup.parent().ok_or_else(|| anyhow::anyhow!("нет папки обновления"))?;
+    let helper = dir.join("TubeDPI-updater.exe");
+    std::fs::copy(&exe, &helper)?;
+    let mut cmd = std::process::Command::new(&helper);
+    cmd.arg("--user-update")
+        .arg(setup)
+        .arg(sha256)
+        .arg(std::process::id().to_string())
+        .arg(&exe)
+        .arg(if minimized { "min" } else { "show" })
+        .current_dir(dir);
+    const NO_WINDOW_DETACHED: u32 = 0x0800_0000 | 0x0000_0008;
+    const BREAKAWAY: u32 = 0x0100_0000;
+    if cmd.creation_flags(NO_WINDOW_DETACHED | BREAKAWAY).spawn().is_err() {
+        cmd.creation_flags(NO_WINDOW_DETACHED).spawn()?;
+    }
+    Ok(())
+}
+
+/// Где стоит установленная версия (после установки) — по записи в «Программах и компонентах».
+fn installed_exe() -> Option<PathBuf> {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tube DPI";
+    let dir = crate::system::reg_string(crate::system::HKEY_LOCAL_MACHINE_ROOT, key, "InstallLocation")?;
+    let exe = PathBuf::from(dir.trim().trim_matches('"')).join("TubeDPI.exe");
+    exe.is_file().then_some(exe)
+}
+
+/// Установщик с правами (окно UAC), тихо, с ожиданием; None — отказались в окне UAC или он не запустился.
+fn run_setup_elevated(setup: &Path) -> Option<u32> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
+    use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |s: &str| s.encode_utf16().chain(std::iter::once(0)).collect::<Vec<u16>>();
+    let (verb, file, params) = (wide("runas"), wide(&setup.display().to_string()), wide("/S"));
+    unsafe {
+        let mut info: SHELLEXECUTEINFOW = std::mem::zeroed();
+        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+        info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC;
+        info.lpVerb = verb.as_ptr();
+        info.lpFile = file.as_ptr();
+        info.lpParameters = params.as_ptr();
+        info.nShow = SW_SHOWNORMAL;
+        if ShellExecuteExW(&mut info) == 0 || info.hProcess.is_null() {
+            return None;
+        }
+        WaitForSingleObject(info.hProcess, 10 * 60 * 1000);
+        let mut code = u32::MAX;
+        GetExitCodeProcess(info.hProcess, &mut code);
+        CloseHandle(info.hProcess);
+        Some(code)
+    }
+}
+
+/// Режим помощника `--user-update <setup> <sha256> <pid> <exe> <min|show>`.
+pub fn apply_user(args: &[String]) {
+    use std::io::Read;
+    use std::os::windows::fs::OpenOptionsExt;
+    let (Some(setup), Some(want), Some(pid), Some(exe)) =
+        (args.first(), args.get(1), args.get(2).and_then(|p| p.parse::<u32>().ok()), args.get(3))
+    else {
+        return;
+    };
+    let minimized = args.get(4).is_some_and(|a| a == "min");
+    let (setup, exe) = (PathBuf::from(setup), PathBuf::from(exe));
+    let dir = setup.parent().map(Path::to_path_buf).unwrap_or_default();
+    let mut log = Vec::new();
+    if !crate::system::wait_process(pid, 15_000) {
+        crate::system::kill_process(pid);
+        crate::system::wait_process(pid, 5_000);
+    }
+    // Установщик открыт без права записи и удаления для других до конца установки: сверенный файл
+    // нельзя подменить между проверкой и запуском.
+    const FILE_SHARE_READ: u32 = 1;
+    let mut target = exe.clone();
+    match std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&setup) {
+        Ok(mut f) => {
+            let mut data = Vec::new();
+            let same = f.read_to_end(&mut data).is_ok() && hex::encode(Sha256::digest(&data)).eq_ignore_ascii_case(want);
+            if !same {
+                log.push("установщик не совпал с релизом".to_string());
+            } else {
+                match run_setup_elevated(&setup) {
+                    None => log.push("установка отменена в окне UAC".to_string()),
+                    Some(0) => match installed_exe() {
+                        Some(new) => {
+                            log.push(format!("установлено: {}", new.display()));
+                            target = new;
+                        }
+                        None => log.push("установлено, но папка программы не найдена".to_string()),
+                    },
+                    Some(code) => log.push(format!("установщик завершился с кодом {code}")),
+                }
+            }
+            drop(f);
+        }
+        Err(e) => log.push(format!("установщик не открылся: {e}")),
+    }
+    let _ = std::fs::write(dir.join("update.log"), log.join("\n"));
+    // Новая версия работает через службу — запускать, когда служба уже отвечает (иначе программа решила бы,
+    // что службы нет, и попросила права ещё раз).
+    if target != exe {
+        for _ in 0..60 {
+            if crate::service::connect() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+    let mut cmd = std::process::Command::new(&target);
+    if let Some(d) = target.parent() {
+        cmd.current_dir(d);
+    }
+    if minimized {
+        cmd.arg("--minimized");
+    }
+    let _ = cmd.spawn();
 }
 
 fn file_hash(p: &Path) -> Option<String> {
@@ -323,11 +468,15 @@ pub fn apply(args: &[String]) {
     // 4. Запустить программу (новую или, если не вышло, прежнюю) — в трей, если окно было закрыто.
     //    Помощник службы работает от имени системы: программа запускается в сеансах пользователей от их имени.
     let flag = if minimized { "--minimized" } else { "" };
-    if service && !sessions.is_empty() {
-        let started = sessions.iter().filter(|s| crate::system::launch_in_session(**s, &exe, flag)).count();
-        if started > 0 {
-            return;
+    if service {
+        // Служба нужна в любом случае: новая её запускает сама, но после неудачной установки её никто не поднял бы.
+        crate::service::start_if_stopped();
+        // Помощник службы работает от имени системы: программу — только в сеансах пользователей и от их имени.
+        // Свою копию от имени системы не запускать (у неё свои настройки — она выключила бы обход всем).
+        for s in &sessions {
+            crate::system::launch_in_session(*s, &exe, flag);
         }
+        return;
     }
     let mut cmd = std::process::Command::new(&exe);
     cmd.current_dir(&app_dir);

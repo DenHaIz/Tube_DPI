@@ -365,14 +365,24 @@ fn place(w: &tauri::WebviewWindow, height: Option<f64>) {
     let area = m.work_area();
     let (wx, wy, ww, wh) = (area.position.x as f64, area.position.y as f64, area.size.width as f64, area.size.height as f64);
     let logical_h = height.unwrap_or_else(|| w.inner_size().map(|p| p.height as f64 / s).unwrap_or(240.0));
-    let pw = POPUP_WIDTH * s;
+    let pw = (POPUP_WIDTH * s).min(ww);
     let ph = (logical_h * s).min(wh);
-    let _ = w.set_size(tauri::PhysicalSize::new(pw.round() as u32, ph.round() as u32));
-    let x = if ax + pw <= wx + ww { ax } else { ax - pw };
+    // Панель задач слева — меню вправо от курсора, справа — влево; снизу или сверху — как поместится.
+    let x = if ax < wx {
+        wx
+    } else if ax >= wx + ww {
+        wx + ww - pw
+    } else if ax + pw <= wx + ww {
+        ax
+    } else {
+        ax - pw
+    };
     let y = if ay > wy + wh / 2.0 { ay - ph } else { ay };
     let x = x.clamp(wx, (wx + ww - pw).max(wx));
     let y = y.clamp(wy, (wy + wh - ph).max(wy));
+    // Сначала место (на мониторе с другим масштабом Windows пересчитает размер), потом размер.
     let _ = w.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+    let _ = w.set_size(tauri::PhysicalSize::new(pw.round() as u32, ph.round() as u32));
 }
 
 pub fn hide_popup(app: &AppHandle) {
@@ -396,7 +406,7 @@ pub fn hide_popup(app: &AppHandle) {
     });
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tray_view(app: AppHandle) -> View {
     let st = app.state::<Arc<App>>();
     view(&app, &st)
@@ -425,7 +435,7 @@ pub fn tray_open_main(app: AppHandle) {
     crate::show_window(&app);
 }
 
-#[tauri::command]
+#[tauri::command(async)]
 pub fn tray_quit(app: AppHandle) {
     crate::quit(&app);
 }

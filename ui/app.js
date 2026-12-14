@@ -13,13 +13,28 @@ const CHECKS = [
   { id: 'discord', title: 'Discord' }
 ]
 
+// Сообщения поверх окна: больше двух сразу не показывается (старое уходит), иначе стопка закрывала бы кнопки.
+const MAX_TOASTS = 2
+function pushToast(el) {
+  const box = $('notices')
+  box.appendChild(el)
+  const live = [...box.children].filter((t) => !t.classList.contains('out'))
+  for (const old of live.slice(0, Math.max(0, live.length - MAX_TOASTS))) {
+    if (old.hide) old.hide()
+    else {
+      old.classList.add('out')
+      setTimeout(() => old.remove(), 300)
+    }
+  }
+}
+
 // Ошибка действия — тем же всплывающим сообщением внизу, что и остальные сообщения.
 function toast(text) {
   const el = document.createElement('div')
   el.className = 'notice-toast error'
   el.setAttribute('role', 'status')
   el.textContent = text
-  $('notices').appendChild(el)
+  pushToast(el)
   setTimeout(() => {
     el.classList.add('out')
     setTimeout(() => el.remove(), 300)
@@ -87,13 +102,16 @@ function structure() {
 
 let layoutKey = ''
 let structureKey = ''
-function layout() {
+// mutate — изменение страницы, которое сдвигает карточки (появилась или ушла плашка): карточки переезжают
+// плавно с прежних мест, а не прыгают.
+function layout(mutate) {
   // Перестройка — с плавным переездом; если раскладка та же, только пересчёт без анимации.
   const items = animated()
   const before = new Map(items.map((el) => [el, el.getBoundingClientRect()]))
+  if (mutate) mutate()
   doLayout()
   const key = structure()
-  if (key === structureKey) return
+  if (key === structureKey && !mutate) return
   const first = !structureKey
   structureKey = key
   if (first || reduceMotion.matches) return
@@ -112,6 +130,18 @@ function layout() {
   }
 }
 function doLayout() {
+  // Перестановка карточек сбрасывает прокрутку (журнал, списки) — запомнить и вернуть.
+  const scrolled = [...document.querySelectorAll('.col, .col *, .sheet, .sheet *')].filter((e) => e.scrollTop > 0).map((e) => [e, e.scrollTop])
+  const log = $('log')
+  const logAtBottom = log.scrollHeight > log.clientHeight && log.scrollTop + log.clientHeight >= log.scrollHeight - 8
+  try {
+    arrange()
+  } finally {
+    for (const [e, top] of scrolled) if (e.scrollTop !== top) e.scrollTop = top
+    if (logAtBottom) log.scrollTop = log.scrollHeight
+  }
+}
+function arrange() {
   const body = document.body
   const prev = body.dataset.layout
   const mode = pickMode(prev)
@@ -172,6 +202,7 @@ function doLayout() {
   // Листы, чьё содержимое уже на экране, закрываются.
   if (!$('sheet-strategies').contains(panels.strategies)) closeSheet($('strategy-sheet'), true)
   if (!$('sheet-settings').contains(panels.settings)) closeSheet($('settings-sheet'), true)
+  syncSheetFlag()
   if (mode === 'wide' && prev !== 'wide') setDisclosure('advanced', true)
   if (body.dataset.journal === 'card' && !hadJournal) refreshLog()
 }
@@ -185,6 +216,8 @@ function relayoutIfNeeded(s) {
     layout()
   }
 }
+// Через секунду после открытия карточки больше не проигрывают анимацию появления (см. style.css, body.settled).
+setTimeout(() => document.body.classList.add('settled'), 1200)
 let layoutFrame = 0
 window.addEventListener('resize', () => {
   if (layoutFrame) return
@@ -196,21 +229,40 @@ window.addEventListener('resize', () => {
 
 // ---------- Листы ----------
 
+// Открыт только один лист: новый сразу закрывает остальные. Пока лист открыт, сообщения уходят наверх
+// (body.sheet-open), чтобы не закрывать кнопки внизу листа.
+function syncSheetFlag() {
+  document.body.classList.toggle('sheet-open', !!document.querySelector('.backdrop:not(.hidden):not(.closing)'))
+}
+
 function openSheet(id) {
   const el = $(id)
+  for (const other of document.querySelectorAll('.backdrop')) if (other !== el) closeSheet(other, true)
+  clearTimeout(el.closeTimer)
   el.classList.remove('hidden', 'closing')
+  syncSheetFlag()
   el.querySelector('.sheet-close')?.focus()
   refresh()
 }
 
 function closeSheet(el, now) {
+  clearTimeout(el.closeTimer)
   if (el.classList.contains('hidden')) return
   if (now) {
+    el.classList.remove('closing')
     el.classList.add('hidden')
+    syncSheetFlag()
     return
   }
   el.classList.add('closing')
-  setTimeout(() => el.classList.add('hidden'), 120)
+  syncSheetFlag()
+  // Скрыть, когда лист доехал вниз (slide-out в style.css — 0.26 с), а не на середине пути;
+  // повторное открытие до этого момента таймер отменяет.
+  el.closeTimer = setTimeout(() => {
+    el.classList.remove('closing')
+    el.classList.add('hidden')
+    syncSheetFlag()
+  }, 260)
 }
 
 for (const sheet of document.querySelectorAll('.backdrop')) {
@@ -255,7 +307,7 @@ let bannersKey = ''
 function renderBanners() {
   if (!state) return
   showNotice(state.notice)
-  const key = [state.engine_ok, conflicts.length, state.game, state.vpn].join('|')
+  const key = [state.engine_ok, conflicts.map((c) => c.name).join(','), state.game, state.vpn].join('|')
   if (key === bannersKey) return
   bannersKey = key
   const items = []
@@ -274,7 +326,19 @@ function renderBanners() {
       })
     )
   }
-  $('banners').replaceChildren(...items)
+  // Плашки, которые уже на экране, остаются (не проигрывают появление заново); карточки под ними переезжают
+  // плавно, а раскладка пересчитывается — главной колонке досталось меньше (или больше) места.
+  const box = $('banners')
+  const old = new Map([...box.children].map((el) => [el.className + '|' + el.textContent, el]))
+  const next = items.map((el) => {
+    const same = old.get(el.className + '|' + el.textContent)
+    if (!same) return el
+    const b = el.querySelector('button')
+    if (b) same.querySelector('button').onclick = b.onclick
+    return same
+  })
+  if (next.length === box.children.length && next.every((el, i) => box.children[i] === el)) return
+  layout(() => box.replaceChildren(...next))
 }
 
 // Сообщения («Работает: ALT5», «Ни одна стратегия не помогла») всплывают поверх окна сверху и сами
@@ -289,7 +353,6 @@ function showNotice(text) {
   el.setAttribute('role', 'status')
   el.textContent = text
   el.onclick = () => hide()
-  $('notices').appendChild(el)
   let gone = false
   const hide = () => {
     if (gone) return
@@ -298,6 +361,8 @@ function showNotice(text) {
     setTimeout(() => el.remove(), 300)
     invoke('dismiss_notice').catch(() => {})
   }
+  el.hide = hide
+  pushToast(el)
   setTimeout(hide, bad ? 6000 : 3000)
 }
 
@@ -319,9 +384,11 @@ function strategyTitle(id) {
   return s ? s.title : '—'
 }
 
+// Строка состояния — в одну строку с многоточием (высота карточки не меняется); полный текст — в подсказке.
 function setStatus(el, textEl, kind, text) {
   el.className = `main-status ${kind}`
   textEl.textContent = text
+  el.title = text
 }
 
 function applyTheme(look, animate) {
@@ -349,33 +416,44 @@ function shortError(e) {
   return 'не работает'
 }
 
+// Плитки стоят на месте, пока обход включён или идёт подбор (до первых результатов — «—»): приход результатов
+// не меняет высоту карточки, а плитки обновляются на месте, не появляясь заново.
 function renderChecks(s, on, picking) {
   const byId = Object.fromEntries(s.checks.map((c) => [c.id, c]))
-  const show = (on || picking) && s.checks.length
-  const key = show ? JSON.stringify(s.checks.map((c) => [c.id, c.ok, c.ms, c.error])) : ''
   const box = $('checks')
+  if (!on && !picking) {
+    if (box.childElementCount) box.replaceChildren()
+    box.dataset.key = ''
+    return
+  }
+  if (box.childElementCount !== CHECKS.length) {
+    box.replaceChildren(
+      ...CHECKS.map((c) => {
+        const el = document.createElement('div')
+        el.className = 'check'
+        el.dataset.id = c.id
+        const name = document.createElement('div')
+        name.className = 'check-name'
+        name.innerHTML = '<span class="dot"></span>'
+        name.append(c.title)
+        const info = document.createElement('div')
+        info.className = 'check-info'
+        el.append(name, info)
+        return el
+      })
+    )
+    box.dataset.key = ''
+  }
+  const key = JSON.stringify(s.checks.map((c) => [c.id, c.ok, c.ms, c.error]))
   if (box.dataset.key === key) return
   box.dataset.key = key
-  box.replaceChildren(
-    ...(show
-      ? CHECKS.map((c) => {
-          const r = byId[c.id]
-          const el = document.createElement('div')
-          el.className = `check ${r ? (r.ok ? 'ok' : 'fail') : ''}`
-          const name = document.createElement('div')
-          name.className = 'check-name'
-          name.innerHTML = '<span class="dot"></span>'
-          name.append(c.title)
-          const info = document.createElement('div')
-          info.className = 'check-info'
-          info.textContent = r ? (r.ok ? `${r.ms} мс` : shortError(r.error)) : '—'
-          if (r && r.ok) info.title = 'Время ответа через обход'
-          if (r && !r.ok) info.title = r.error || ''
-          el.append(name, info)
-          return el
-        })
-      : [])
-  )
+  for (const el of box.children) {
+    const r = byId[el.dataset.id]
+    el.className = `check ${r ? (r.ok ? 'ok' : 'fail') : ''}`
+    const info = el.querySelector('.check-info')
+    info.textContent = r ? (r.ok ? `${r.ms} мс` : shortError(r.error)) : '—'
+    info.title = r ? (r.ok ? 'Время ответа через обход' : r.error || '') : ''
+  }
 }
 
 function renderStrategies(s, picking) {
@@ -418,7 +496,7 @@ function renderUpdates(s) {
   } else if (s.update) {
     fu.classList.remove('hidden')
     fu.disabled = false
-    fu.textContent = s.installed ? `Обновить до ${s.update.version}` : `Скачать ${s.update.version}`
+    fu.textContent = `Обновить до ${s.update.version}`
     upd.textContent = fu.textContent
     upd.disabled = false
     upd.classList.add('btn-primary')
@@ -481,6 +559,7 @@ function render() {
     const f = el.dataset.flag
     setSwitch(el, f === 'autostart' ? s.autostart : s.settings[f])
   }
+  setSwitch($('game-switch'), s.settings.options.game_switch !== false)
   renderBanners()
   relayoutIfNeeded(s)
 }
@@ -546,6 +625,24 @@ async function copy(text, ok) {
 }
 $('tg-copy').onclick = () => copy(state.tg_link, 'Ссылка скопирована')
 $('log-copy').onclick = async () => copy((await invoke('get_log')).join('\n'), 'Журнал скопирован')
+$('report').onclick = async () => {
+  const b = $('report')
+  b.disabled = true
+  try {
+    const [, text] = await invoke('make_report')
+    let copied = true
+    try {
+      await navigator.clipboard.writeText(text)
+    } catch {
+      copied = false
+    }
+    toast(copied ? 'Отчёт сохранён на рабочем столе и скопирован' : 'Отчёт сохранён на рабочем столе')
+  } catch (e) {
+    toast('Не удалось сохранить отчёт: ' + e)
+  } finally {
+    b.disabled = false
+  }
+}
 
 const options = () => ({ ...state.settings.options })
 $('ws').onchange = (e) => call('set_options', { options: { ...options(), youtube_ws: e.target.value } })
@@ -562,6 +659,7 @@ for (const b of document.querySelectorAll('.theme-seg button')) {
     applyTheme(look, true)
   }
 }
+$('game-switch').onclick = () => call('set_options', { options: { ...options(), game_switch: state.settings.options.game_switch === false } })
 for (const el of document.querySelectorAll('[data-flag]')) {
   el.onclick = () => {
     const f = el.dataset.flag

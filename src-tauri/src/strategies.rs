@@ -24,12 +24,19 @@ pub enum YoutubeWs {
     WsDisorder2,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Options {
     pub game_filter: GameFilter,
     pub game_tcp: String,
     pub game_udp: String,
     pub youtube_ws: YoutubeWs,
+    /// Смена стратегии вручную во время игры с античитом без перезапуска winws2 (см. build_switchable).
+    #[serde(default = "yes")]
+    pub game_switch: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for Options {
@@ -39,6 +46,7 @@ impl Default for Options {
             game_tcp: "1024-65535".into(),
             game_udp: "1024-65535".into(),
             youtube_ws: YoutubeWs::WsDisorder,
+            game_switch: true,
         }
     }
 }
@@ -185,6 +193,197 @@ pub fn build_args(paths: &Paths, id: &str, opts: &Options) -> anyhow::Result<Vec
     Ok(tokenize(&line))
 }
 
+// ---------- Сборка стратегий с переключателем ----------
+
+/// Lua-переключатель (кладётся в папку lua движка) и файл с номером выбранной стратегии (в папке winws2).
+pub const SELECT_LUA: &str = include_str!("../lua/tubedpi.lua");
+pub const SELECT_FILE: &str = "tubedpi-strategy.txt";
+
+/// Токены действий профиля: инструкции и фильтры --payload/--in-range/--out-range (действуют на следующие).
+fn is_desync(t: &str) -> bool {
+    ["--lua-desync=", "--payload=", "--in-range=", "--out-range="].iter().any(|p| t.starts_with(p))
+}
+
+/// Глобальные определения, которые объединяются из всех стратегий: блобы и Lua-скрипты.
+fn is_merge(t: &str) -> bool {
+    t.starts_with("--blob=") || t.starts_with("--lua-init=")
+}
+
+fn blob_name(t: &str) -> &str {
+    t.trim_start_matches("--blob=").split(':').next().unwrap_or("")
+}
+
+fn split_profiles(args: &[String]) -> Vec<Vec<String>> {
+    let mut out = vec![Vec::new()];
+    for a in args {
+        if a == "--new" {
+            out.push(Vec::new());
+        } else if let Some(last) = out.last_mut() {
+            last.push(a.clone());
+        }
+    }
+    out
+}
+
+fn plain_of(seg: &[String]) -> Vec<String> {
+    seg.iter().filter(|t| !is_desync(t) && !is_merge(t)).cloned().collect()
+}
+
+fn desync_of(seg: &[String]) -> Vec<String> {
+    seg.iter().filter(|t| is_desync(t)).cloned().collect()
+}
+
+/// Фильтры, с которыми переключатель вызывается для пакета: объединение фильтров всех инструкций профиля —
+/// Lua вызывается для тех же пакетов, что и без переключателя (а не для каждого пакета видео).
+fn selector_filters(blocks: &[&Vec<String>]) -> (String, String, String) {
+    use std::collections::BTreeSet;
+    let mut payloads = BTreeSet::new();
+    let mut any_payload = false;
+    let mut outs = BTreeSet::new();
+    let mut ins = BTreeSet::new();
+    for block in blocks {
+        let (mut p, mut o, mut i) = ("all".to_string(), "a".to_string(), "x".to_string());
+        for t in block.iter() {
+            if let Some(v) = t.strip_prefix("--payload=") {
+                p = v.to_string();
+            } else if let Some(v) = t.strip_prefix("--out-range=") {
+                o = v.to_string();
+            } else if let Some(v) = t.strip_prefix("--in-range=") {
+                i = v.to_string();
+            } else {
+                if p == "all" || p == "known" {
+                    any_payload = true;
+                } else {
+                    payloads.extend(p.split(',').map(str::to_string));
+                }
+                outs.insert(o.clone());
+                ins.insert(i.clone());
+            }
+        }
+    }
+    let payload = if any_payload || payloads.is_empty() { "all".to_string() } else { payloads.into_iter().collect::<Vec<_>>().join(",") };
+    let one = |set: BTreeSet<String>, wide: &str, none: &str| match set.len() {
+        0 => none.to_string(),
+        1 => set.into_iter().next().unwrap_or_else(|| wide.to_string()),
+        _ => wide.to_string(),
+    };
+    (payload, one(outs, "a", "a"), one(ins, "a", "x"))
+}
+
+/// Предел длины командной строки winws2: у Windows — 32 767 символов (одна стратегия — около 4 тысяч,
+/// каждая следующая в сборке — около 2,4 тысячи; все 19 совместимых не помещаются — ошибка 206).
+const CMDLINE_BUDGET: usize = 30_000;
+
+fn cmdline_len(args: &[String]) -> usize {
+    // Пробел и кавычки вокруг каждого аргумента + путь к exe.
+    args.iter().map(|a| a.len() + 3).sum::<usize>() + 300
+}
+
+/// Аргументы winws2 со стратегиями, совместимыми с выбранной (те же профили и фильтры, разные только
+/// инструкции): инструкции каждой помечены strategy=N, перед ними — переключатель tubedpi_select. Выбранная —
+/// номер 1, без файла выбора работает она одна. Сначала — `prefer` (рабочие в этой сети), потом остальные,
+/// пока командная строка помещается. Возвращает аргументы и имена стратегий по номерам (индекс + 1).
+pub fn build_switchable(paths: &Paths, selected: &str, opts: &Options, prefer: &[String]) -> anyhow::Result<(Vec<String>, Vec<String>)> {
+    let base = build_args(paths, selected, opts)?;
+    let base_segs = split_profiles(&base);
+    let base_plain: Vec<Vec<String>> = base_segs.iter().map(|s| plain_of(s)).collect();
+    let mut ids = vec![selected.to_string()];
+    let mut descs: Vec<Vec<Vec<String>>> = vec![base_segs.iter().map(|s| desync_of(s)).collect()];
+    let mut merges: Vec<String> = base.iter().filter(|t| is_merge(t)).cloned().collect();
+    let mut extra: Vec<String> = Vec::new();
+    let all = list(paths);
+    let mut order: Vec<String> = prefer.iter().filter(|p| all.iter().any(|s| &s.id == *p)).cloned().collect();
+    order.extend(all.iter().map(|s| s.id.clone()));
+    let mut seen = std::collections::HashSet::new();
+    order.retain(|id| id != selected && seen.insert(id.clone()));
+    let mut best: Option<(Vec<String>, Vec<String>)> = None;
+    for id in order {
+        let Ok(args) = build_args(paths, &id, opts) else { continue };
+        let segs = split_profiles(&args);
+        if segs.len() != base_segs.len() || segs.iter().zip(&base_plain).any(|(seg, plain)| &plain_of(seg) != plain) {
+            continue;
+        }
+        let new: Vec<String> = args.iter().filter(|t| is_merge(t) && !merges.contains(t)).cloned().collect();
+        // Блоб с тем же именем, но другим содержимым — две стратегии не уживутся в одном запуске.
+        if new.iter().any(|t| t.starts_with("--blob=") && merges.iter().any(|m| m.starts_with("--blob=") && blob_name(m) == blob_name(t))) {
+            continue;
+        }
+        let mut try_ids = ids.clone();
+        try_ids.push(id.clone());
+        let mut try_descs = descs.clone();
+        try_descs.push(segs.iter().map(|s| desync_of(s)).collect());
+        let mut try_extra = extra.clone();
+        try_extra.extend(new.iter().cloned());
+        let out = assemble(paths, &base_segs, &try_descs, &try_extra)?;
+        if cmdline_len(&out) > CMDLINE_BUDGET {
+            continue;
+        }
+        merges.extend(new);
+        extra = try_extra;
+        ids = try_ids;
+        descs = try_descs;
+        best = Some((out, ids.clone()));
+    }
+    best.ok_or_else(|| anyhow::anyhow!("нет совместимых стратегий"))
+}
+
+fn assemble(paths: &Paths, base_segs: &[Vec<String>], descs: &[Vec<Vec<String>>], extra: &[String]) -> anyhow::Result<Vec<String>> {
+    let lua_init = format!("--lua-init=@{}tubedpi.lua", dir_var(&paths.lua));
+    let mut out = Vec::new();
+    for (k, seg) in base_segs.iter().enumerate() {
+        if k > 0 {
+            out.push("--new".to_string());
+        }
+        let blocks: Vec<&Vec<String>> = descs.iter().map(|d| &d[k]).collect();
+        if blocks.iter().all(|b| *b == blocks[0]) {
+            out.extend(seg.iter().cloned());
+        } else {
+            out.extend(seg.iter().filter(|t| !is_desync(t)).cloned());
+            let (p, o, i) = selector_filters(&blocks);
+            out.push(format!("--payload={p}"));
+            out.push(format!("--out-range={o}"));
+            out.push(format!("--in-range={i}"));
+            out.push("--lua-desync=tubedpi_select".to_string());
+            for (j, block) in blocks.iter().enumerate() {
+                out.extend(["--payload=all".to_string(), "--out-range=a".to_string(), "--in-range=x".to_string()]);
+                for t in block.iter() {
+                    if t.starts_with("--lua-desync=") {
+                        out.push(format!("{t}:strategy={}", j + 1));
+                    } else {
+                        out.push(t.clone());
+                    }
+                }
+            }
+        }
+        // Блобы и скрипты остальных стратегий и сам переключатель — после последнего --lua-init выбранной.
+        if k == 0 {
+            let at = out.iter().rposition(|t| t.starts_with("--lua-init=")).ok_or_else(|| anyhow::anyhow!("в стратегии нет --lua-init"))?;
+            let mut add = extra.to_vec();
+            add.push(lua_init.clone());
+            out.splice(at + 1..at + 1, add);
+        }
+    }
+    Ok(out)
+}
+
+/// Положить переключатель в папку lua движка (если его там нет или он другой).
+pub fn ensure_select_lua(paths: &Paths) -> anyhow::Result<()> {
+    let p = paths.lua.join("tubedpi.lua");
+    if std::fs::read_to_string(&p).ok().as_deref() != Some(SELECT_LUA) {
+        std::fs::write(&p, SELECT_LUA)?;
+    }
+    Ok(())
+}
+
+/// Номер стратегии для переключателя (работающий winws2 читает его не позже чем через секунду).
+pub fn write_selection(paths: &Paths, n: usize) -> anyhow::Result<()> {
+    let p = paths.bin.join(SELECT_FILE);
+    let tmp = paths.bin.join(format!("{SELECT_FILE}.tmp"));
+    std::fs::write(&tmp, format!("{n}\n"))?;
+    std::fs::rename(&tmp, &p)?;
+    Ok(())
+}
+
 /// Текст после `winws2.exe"` до конца команды: строки, оканчивающиеся на ^, склеиваются, пустые пропускаются.
 fn extract_command(text: &str) -> Option<String> {
     let mut lines = text.lines();
@@ -252,7 +451,9 @@ pub fn ensure_user_lists(paths: &Paths) {
     ];
     for (name, content) in files {
         let p = paths.lists.join(name);
-        if !p.exists() {
+        // Нет файла или он пустой (winws2 с пустым списком не запускается) — исходное содержимое.
+        let empty = std::fs::read_to_string(&p).map(|t| t.trim().is_empty()).unwrap_or(true);
+        if empty {
             let _ = std::fs::write(p, content);
         }
     }
@@ -355,6 +556,41 @@ mod tests {
                     assert!(args.iter().all(|a| !a.contains('"') && !a.contains('^')), "{}", s.id);
                 }
             }
+        }
+    }
+
+    /// Сборка с переключателем из настоящего релиза: выбранная — номер 1, в профилях с разными инструкциями
+    /// переключатель стоит первым и у каждой инструкции есть strategy=N, число профилей — как у выбранной.
+    #[test]
+    fn real_release_switchable() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine");
+        if !root.join("bin/winws2.exe").exists() {
+            return;
+        }
+        let paths = Paths::new(&root);
+        for s in list(&paths) {
+            let opts = Options::default();
+            let Ok((args, ids)) = build_switchable(&paths, &s.id, &opts, &[]) else {
+                println!("{}: без сборки", s.id);
+                continue;
+            };
+            assert_eq!(ids[0], s.id);
+            assert!(ids.len() >= 2);
+            let single = build_args(&paths, &s.id, &opts).unwrap();
+            let news = |a: &[String]| a.iter().filter(|t| *t == "--new").count();
+            assert_eq!(news(&args), news(&single), "{}", s.id);
+            assert_eq!(args.iter().filter(|a| a.ends_with("tubedpi.lua")).count(), 1);
+            for seg in split_profiles(&args) {
+                let desync: Vec<&String> = seg.iter().filter(|t| t.starts_with("--lua-desync=")).collect();
+                if desync.first().is_some_and(|d| *d == "--lua-desync=tubedpi_select") {
+                    assert!(desync[1..].iter().all(|d| d.contains(":strategy=")), "{}", s.id);
+                    let n: Vec<usize> = desync[1..].iter().filter_map(|d| d.rsplit(":strategy=").next()?.parse().ok()).collect();
+                    assert_eq!(n.iter().max().copied(), Some(ids.len()), "{}", s.id);
+                }
+            }
+            let len = |a: &[String]| a.iter().map(|t| t.len() + 3).sum::<usize>();
+            assert!(cmdline_len(&args) <= CMDLINE_BUDGET, "{}", s.id);
+            println!("{}: в сборке {}, длина {} (одна — {})", s.id, ids.len(), len(&args), len(&single));
         }
     }
 }
