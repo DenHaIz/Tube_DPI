@@ -440,6 +440,8 @@ struct StateDto {
     checks: Vec<CheckResult>,
     notice: Option<String>,
     tg_running: bool,
+    /// Связь прокси с Telegram: "" (ещё не пробовали), direct, cloudflare, fail.
+    tg_link_state: &'static str,
     tg_link: String,
     autostart: bool,
     update: Option<update::UpdateInfo>,
@@ -479,6 +481,7 @@ fn get_state(app: AppHandle, st: AppState) -> StateDto {
         checks: st.checks.lock().unwrap().clone(),
         notice: st.notice.lock().unwrap().clone(),
         tg_running: st.tg.lock().unwrap().is_some(),
+        tg_link_state: tgproxy::link(),
         tg_link: tgproxy::tg_link(settings.tg_port, &settings.tg_secret),
         autostart: AUTOSTART.load(Ordering::Relaxed),
         update: st.update.lock().unwrap().clone(),

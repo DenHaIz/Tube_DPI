@@ -147,7 +147,7 @@ fn view(app: &AppHandle, st: &App) -> View {
         }
     }
     if tg {
-        tooltip += if tg_running { "\nTelegram: прокси работает" } else { "\nTelegram: прокси не запущен" };
+        tooltip += if tg_running && crate::tgproxy::link() == "fail" { "\nTelegram: нет связи" } else if tg_running { "\nTelegram: прокси работает" } else { "\nTelegram: прокси не запущен" };
     }
     let updating = st.updating.lock().unwrap().clone();
     let available = st.update.lock().unwrap().as_ref().map(|u| u.version.clone());

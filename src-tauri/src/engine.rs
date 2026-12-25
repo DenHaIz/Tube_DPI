@@ -196,13 +196,24 @@ impl Engine {
             }
             // Не запустился (длинная командная строка и т. п.) или сразу вышел (ошибка в Lua, старый движок) —
             // обычный запуск одной стратегии: обход важнее смены во время игр.
-            let spawned = self.spawn(&paths.bin, &args, id);
-            if let Err(e) = &spawned {
-                push_level(&self.log, Level::Warn, format!("сборка стратегий: {e}"));
-            } else {
+            // Сразу после установки или старта службы Windows изредка не даёт winws2 подняться (0xc0000142) —
+            // вторая попытка проходит.
+            let mut up = false;
+            for attempt in 0..2 {
+                if attempt > 0 {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                }
+                if let Err(e) = self.spawn(&paths.bin, &args, id) {
+                    push_level(&self.log, Level::Warn, format!("сборка стратегий: {e}"));
+                    break;
+                }
                 std::thread::sleep(std::time::Duration::from_millis(1200));
+                up = self.is_running();
+                if up {
+                    break;
+                }
             }
-            if spawned.is_ok() && self.is_running() {
+            if up {
                 push_log(&self.log, format!("смена во время игр: {} совместимых стратегий", ids.len()));
                 self.args = args;
                 self.switch_ids = ids;

@@ -785,7 +785,8 @@ function paint(s, problem) {
   // Telegram.
   const tgOn = s.settings.tg_enabled
   setSwitch($('tg'), tgOn)
-  if (tgOn && s.tg_running) setStatus($('tg-status'), $('tg-text'), 'on', `Прокси работает · порт ${s.settings.tg_port}`)
+  if (tgOn && s.tg_running && s.tg_link_state === 'fail') setStatus($('tg-status'), $('tg-text'), 'bad', 'Нет связи с Telegram, пробую снова')
+  else if (tgOn && s.tg_running) setStatus($('tg-status'), $('tg-text'), 'on', s.tg_link_state === 'cloudflare' ? 'Работает через Cloudflare' : `Прокси работает · порт ${s.settings.tg_port}`)
   else if (tgOn) setStatus($('tg-status'), $('tg-text'), 'busy', 'Запускаю…')
   else setStatus($('tg-status'), $('tg-text'), '', 'Выключено')
   $('tg-actions').classList.toggle('hidden', !tgOn)
