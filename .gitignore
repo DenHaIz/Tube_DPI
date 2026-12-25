@@ -5,3 +5,5 @@
 /dist/
 /.toolchain
 /renders/
+# Адреса и учётные записи ПК владельца
+/HANDOFF.local.md

@@ -1,4 +1,4 @@
-param([string]$Out = 'C:\Users\Mate\tdpi\tray.png')
+param([string]$Out = "$env:USERPROFILE\tdpi\tray.png")
 # Opens the Tube DPI tray menu (posts a right-click to the tray-icon window) and takes a screenshot.
 Add-Type @'
 using System;
