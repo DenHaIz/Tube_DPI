@@ -6,7 +6,41 @@
   <title>Tube DPI</title>
   <link rel="stylesheet" href="style.css" />
 </head>
-<body>
+<body class="boot">
+  <!-- Значки — один набор (Lucide, ISC): одинаковая сетка 24, толщина и скруглённые концы. Рисуются через <use>
+       размером в целое число пикселей (style.css, .ico) — без размытых и «ступенчатых» краёв. -->
+  <svg class="sprite" aria-hidden="true">
+    <symbol id="i-gear" viewBox="0 0 24 24"><path d="M9.671 4.136a2.34 2.34 0 0 1 4.659 0 2.34 2.34 0 0 0 3.319 1.915 2.34 2.34 0 0 1 2.33 4.033 2.34 2.34 0 0 0 0 3.831 2.34 2.34 0 0 1-2.33 4.033 2.34 2.34 0 0 0-3.319 1.915 2.34 2.34 0 0 1-4.659 0 2.34 2.34 0 0 0-3.32-1.915 2.34 2.34 0 0 1-2.33-4.033 2.34 2.34 0 0 0 0-3.831A2.34 2.34 0 0 1 6.35 6.051a2.34 2.34 0 0 0 3.319-1.915"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-right" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+    <symbol id="i-ok" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-warn" viewBox="0 0 24 24"><path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/></symbol>
+    <symbol id="i-bad" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="m15 9-6 6"/><path d="m9 9 6 6"/></symbol>
+    <symbol id="i-wait" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M8 12h8"/></symbol>
+    <symbol id="i-youtube" viewBox="0 0 24 24"><path d="M2.5 17a24.12 24.12 0 0 1 0-10 2 2 0 0 1 1.4-1.4 49.56 49.56 0 0 1 16.2 0A2 2 0 0 1 21.5 7a24.12 24.12 0 0 1 0 10 2 2 0 0 1-1.4 1.4 49.55 49.55 0 0 1-16.2 0A2 2 0 0 1 2.5 17"/><path d="m10 15 5-3-5-3z"/></symbol>
+    <symbol id="i-discord" viewBox="0 0 24 24"><path d="M3 14h3a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-7a9 9 0 0 1 18 0v7a2 2 0 0 1-2 2h-1a2 2 0 0 1-2-2v-3a2 2 0 0 1 2-2h3"/></symbol>
+    <symbol id="i-telegram" viewBox="0 0 24 24"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.496.496 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></symbol>
+    <symbol id="i-proven" viewBox="0 0 24 24"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/><path d="m9 12 2 2 4-4"/></symbol>
+    <symbol id="i-wand" viewBox="0 0 24 24"><path d="m21.64 3.64-1.28-1.28a1.21 1.21 0 0 0-1.72 0L2.36 18.64a1.21 1.21 0 0 0 0 1.72l1.28 1.28a1.2 1.2 0 0 0 1.72 0L21.64 5.36a1.2 1.2 0 0 0 0-1.72"/><path d="m14 7 3 3"/><path d="M5 6v4"/><path d="M19 14v4"/><path d="M10 2v2"/><path d="M7 8H3"/><path d="M21 16h-4"/><path d="M11 3H9"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect width="18" height="18" x="3" y="3" rx="2"/></symbol>
+    <symbol id="i-route" viewBox="0 0 24 24"><circle cx="6" cy="19" r="3"/><path d="M9 19h8.5a3.5 3.5 0 0 0 0-7h-11a3.5 3.5 0 0 1 0-7H15"/><circle cx="18" cy="5" r="3"/></symbol>
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/></symbol>
+    <symbol id="i-report" viewBox="0 0 24 24"><path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M14 2v4a2 2 0 0 0 2 2h4"/><path d="M10 9H8"/><path d="M16 13H8"/><path d="M16 17H8"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M10 5H3"/><path d="M12 19H3"/><path d="M14 3v4"/><path d="M16 17v4"/><path d="M21 12h-9"/><path d="M21 19h-5"/><path d="M21 5h-7"/><path d="M8 10v4"/><path d="M8 12H3"/></symbol>
+    <symbol id="i-list" viewBox="0 0 24 24"><path d="M3 5h.01"/><path d="M3 12h.01"/><path d="M3 19h.01"/><path d="M8 5h13"/><path d="M8 12h13"/><path d="M8 19h13"/></symbol>
+    <symbol id="i-log" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/></symbol>
+    <symbol id="i-about" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 16v-4"/><path d="M12 8h.01"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 15V3"/><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/></symbol>
+    <symbol id="i-game" viewBox="0 0 24 24"><line x1="6" x2="10" y1="11" y2="11"/><line x1="8" x2="8" y1="9" y2="13"/><line x1="15" x2="15.01" y1="12" y2="12"/><line x1="18" x2="18.01" y1="10" y2="10"/><path d="M17.32 5H6.68a4 4 0 0 0-3.978 3.59c-.006.052-.01.101-.017.152C2.604 9.416 2 14.456 2 16a3 3 0 0 0 3 3c1 0 1.5-.5 2-1l1.414-1.414A2 2 0 0 1 9.828 16h4.344a2 2 0 0 1 1.414.586L17 18c.5.5 1 1 2 1a3 3 0 0 0 3-3c0-1.545-.604-6.584-.685-7.258-.007-.05-.011-.1-.017-.151A4 4 0 0 0 17.32 5z"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="10"/><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"/><path d="M2 12h20"/></symbol>
+    <symbol id="i-ban" viewBox="0 0 24 24"><path d="M4.929 4.929 19.07 19.071"/><circle cx="12" cy="12" r="10"/></symbol>
+    <symbol id="i-network" viewBox="0 0 24 24"><rect x="16" y="16" width="6" height="6" rx="1"/><rect x="2" y="16" width="6" height="6" rx="1"/><rect x="9" y="2" width="6" height="6" rx="1"/><path d="M5 16v-3a1 1 0 0 1 1-1h12a1 1 0 0 1 1 1v3"/><path d="M12 12V8"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><path d="M20 6 9 17l-5-5"/></symbol>
+  </svg>
   <div class="glow" aria-hidden="true"></div>
   <main class="page">
     <header class="titlebar">
@@ -17,9 +51,7 @@
       </svg>
       <div class="brand">Tube DPI</div>
       <span class="spacer"></span>
-      <button class="icon-btn" id="open-settings" aria-label="Настройки" title="Настройки">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
-      </button>
+      <button class="btn settings-btn" id="open-settings"><svg class="ico" aria-hidden="true"><use href="#i-gear"/></svg>Настройки</button>
     </header>
 
     <div id="banners"></div>
@@ -30,7 +62,7 @@
         <!-- Обход. -->
         <section class="card main-card">
           <div class="main-row">
-            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 2.6v5.6c0 4.4-3 8-7 9.8-4-1.8-7-5.4-7-9.8V5.6z"/></svg></span>
+            <span class="card-icon"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg></span>
             <div class="main-text">
               <div class="main-title">YouTube и Discord</div>
               <div class="main-status" id="status"><span class="dot"></span><span id="status-text">Выключено</span></div>
@@ -39,17 +71,32 @@
           </div>
           <div class="progress hidden" id="progress"><div class="progress-bar" id="progress-bar"></div></div>
           <div class="checks" id="checks"></div>
-          <div class="actions bypass-actions">
-            <button class="btn" id="open-strategy">Стратегия <b id="strategy-name">—</b><span class="chev">›</span></button>
-            <button class="btn" id="pick">Подобрать</button>
-            <button class="btn" id="check" title="Проверить, открываются ли сайты">Проверить</button>
+          <!-- Что не так и что с этим сделать — одной строкой с одной кнопкой. -->
+          <div class="finding hidden" id="finding">
+            <svg class="ico" aria-hidden="true"><use href="#i-warn"/></svg>
+            <div class="finding-text"><div class="finding-title" id="finding-title"></div><div class="finding-sub" id="finding-sub"></div></div>
+            <button class="btn" id="finding-btn"></button>
           </div>
+          <!-- Первый запуск: три шага вместо пустого места. -->
+          <ol class="steps hidden" id="steps">
+            <li><span class="step-num">1</span>Включите переключатель</li>
+            <li><span class="step-num">2</span>Подождите около минуты — обход подберётся сам</li>
+            <li><span class="step-num">3</span>Откройте YouTube или Discord</li>
+          </ol>
+          <div class="actions bypass-actions">
+            <button class="btn" id="open-strategy"><svg class="ico" aria-hidden="true"><use href="#i-route"/></svg>Стратегия <b id="strategy-name">—</b><svg class="ico chev" aria-hidden="true"><use href="#i-right"/></svg></button>
+            <button class="btn" id="pick"><svg class="ico" aria-hidden="true"><use href="#i-wand"/></svg><span>Подобрать</span></button>
+            <button class="btn" id="check" title="Проверить, открываются ли сайты"><svg class="ico" aria-hidden="true"><use href="#i-refresh"/></svg><span>Проверить</span></button>
+          </div>
+          <!-- Автосмена — всегда на виду, рядом со стратегией. -->
+          <div class="row" title="Стратегия не работает — программа сама найдёт другую"><span class="row-title">Автосмена стратегии</span>
+            <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
         </section>
 
         <!-- Telegram. -->
         <section class="card main-card tg-card">
           <div class="main-row">
-            <span class="card-icon" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><g transform="translate(-0.9 0.9)"><path d="M14.536 21.686a.5.5 0 0 0 .937-.024l6.5-19a.497.497 0 0 0-.635-.635l-19 6.5a.5.5 0 0 0-.024.937l7.93 3.18a2 2 0 0 1 1.112 1.11z"/><path d="m21.854 2.147-10.94 10.939"/></g></svg></span>
+            <span class="card-icon"><svg class="ico" aria-hidden="true"><use href="#i-telegram"/></svg></span>
             <div class="main-text">
               <div class="main-title">Telegram</div>
               <div class="main-status" id="tg-status"><span class="dot"></span><span id="tg-text">Выключено</span></div>
@@ -57,8 +104,8 @@
             <button class="switch switch-lg" role="switch" id="tg" aria-label="Прокси для Telegram"><span class="switch-knob"></span></button>
           </div>
           <div class="actions tg-actions hidden" id="tg-actions">
-            <button class="btn btn-primary" id="tg-open">Подключить Telegram</button>
-            <button class="btn" id="tg-copy">Скопировать ссылку</button>
+            <button class="btn btn-primary" id="tg-open"><svg class="ico" aria-hidden="true"><use href="#i-link"/></svg>Подключить Telegram</button>
+            <button class="btn" id="tg-copy"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>Скопировать ссылку</button>
           </div>
         </section>
 
@@ -67,8 +114,6 @@
           <!-- Строки появляются по порядку, пока помещаются (app.js, layout). -->
           <div class="row quick-extra hidden"><span class="row-title">Запускать вместе с Windows</span>
             <button class="switch" role="switch" data-flag="autostart" aria-label="Запускать вместе с Windows"><span class="switch-knob"></span></button></div>
-          <div class="row quick-extra hidden"><span class="row-title">Автосмена стратегии</span>
-            <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
           <div class="row row-stack quick-extra hidden"><span class="row-title">Тема</span>
             <div class="segmented theme-seg" aria-label="Тема">
               <button data-v="system">Как в Windows</button><button data-v="light">Светлая</button><button data-v="dark">Тёмная</button><button data-v="oled">OLED</button>
@@ -103,9 +148,9 @@
         <h2>Стратегия</h2>
       </div>
       <div class="panel-actions">
-        <button class="btn btn-primary" id="pick2">Подобрать автоматически</button>
+        <button class="btn btn-primary" id="pick2"><svg class="ico" aria-hidden="true"><use href="#i-wand"/></svg><span>Подобрать автоматически</span></button>
       </div>
-      <div class="list" id="strategy-list"></div>
+      <div class="strategies" id="strategy-list"></div>
     </section>
 
     <section class="panel" id="panel-settings">
@@ -113,92 +158,97 @@
         <h2>Настройки</h2>
       </div>
 
-      <div class="group">
-        <div class="row only-wide"><span class="row-title">Запускать вместе с Windows</span>
-          <button class="switch" role="switch" data-flag="autostart" aria-label="Запускать вместе с Windows"><span class="switch-knob"></span></button></div>
-        <div class="row only-wide"><span class="row-title">Автосмена стратегии</span>
-          <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
-        <div class="row row-stack"><span class="row-title">Тема</span>
-          <div class="segmented theme-seg" aria-label="Тема">
-            <button data-v="system">Как в Windows</button><button data-v="light">Светлая</button><button data-v="dark">Тёмная</button><button data-v="oled">OLED</button>
-          </div></div>
+      <!-- Вкладки: все страницы лежат одна на другой, поэтому высота одна и при переключении ничего не прыгает. -->
+      <div class="tabs" role="tablist">
+        <button class="tab" role="tab" id="tab-general" data-tab="general" aria-controls="page-general"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>Общие</button>
+        <button class="tab" role="tab" id="tab-bypass" data-tab="bypass" aria-controls="page-bypass"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg>Обход</button>
+        <button class="tab" role="tab" id="tab-sites" data-tab="sites" aria-controls="page-sites"><svg class="ico" aria-hidden="true"><use href="#i-list"/></svg>Сайты</button>
+        <button class="tab" role="tab" id="tab-journal" data-tab="journal" aria-controls="page-journal"><svg class="ico" aria-hidden="true"><use href="#i-log"/></svg>Журнал</button>
       </div>
-
-      <div class="group updates">
-        <div class="row"><span class="row-title">Версия <span class="version-num" id="set-version"></span></span>
-          <button class="btn" id="upd-btn">Проверить</button></div>
-        <div class="row"><span class="row-title">Проверять обновления</span>
-          <button class="switch" role="switch" data-flag="check_updates" aria-label="Проверять обновления"><span class="switch-knob"></span></button></div>
-        <div class="row"><span class="row-title">Обновлять автоматически</span>
-          <button class="switch" role="switch" data-flag="auto_update" aria-label="Обновлять автоматически"><span class="switch-knob"></span></button></div>
-      </div>
-
-      <button class="disclosure" data-toggle="advanced" aria-expanded="false">Дополнительно <span class="chev">›</span></button>
-      <div class="group collapse" id="advanced"><div class="inner">
-        <div class="row"><span class="row-title" title="Режим YouTube WS из стратегий Flowseal">Обход для видео</span>
-          <select class="select" id="ws" aria-label="Обход для видео">
-            <option value="ws-disorder">Обычный</option>
-            <option value="ws-disorder2">Усиленный</option>
-            <option value="ws-fake">С фейком</option>
-            <option value="disabled">Выключен</option>
-          </select></div>
-        <div class="row row-stack"><span class="row-title">Игры</span>
-          <div class="segmented" id="game" aria-label="Игры">
-            <button data-v="disabled">Выкл</button><button data-v="all">TCP и UDP</button><button data-v="tcp">TCP</button><button data-v="udp">UDP</button>
-          </div></div>
-        <div class="row" title="Во время игр с античитом обход нельзя перезапустить. Если настройка включена, стратегия меняется без перезапуска: сама, когда обход перестал работать, или вручную"><span class="row-title">Смена стратегии во время игр</span>
-          <button class="switch" role="switch" id="game-switch" aria-label="Смена стратегии во время игр"><span class="switch-knob"></span></button></div>
-        <div class="row row-stack"><span class="row-title">Обход по IP-адресам</span>
-          <div class="segmented" id="ipset" aria-label="Обход по IP-адресам">
-            <button data-v="none">Выкл</button><button data-v="loaded">По списку</button><button data-v="any">Все адреса</button>
-          </div></div>
-      </div>
-      </div>
-
-      <button class="disclosure" data-toggle="lists" aria-expanded="false">Списки сайтов <span class="chev">›</span></button>
-      <div class="group collapse" id="lists"><div class="inner">
-        <div class="actions">
-          <button class="btn" data-list="list-general-user.txt">Мои сайты</button>
-          <button class="btn" data-list="list-exclude-user.txt">Исключения</button>
-          <button class="btn" data-list="ipset-exclude-user.txt">Исключения IP</button>
+      <div class="pages">
+        <div class="tab-page" role="tabpanel" id="page-general">
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-sliders"/></svg>Приложение</h3>
+            <div class="row"><span class="row-title">Запускать вместе с Windows<small>Обход включится сам, без окна</small></span>
+              <button class="switch" role="switch" data-flag="autostart" aria-label="Запускать вместе с Windows"><span class="switch-knob"></span></button></div>
+            <div class="row row-stack"><span class="row-title">Тема</span>
+              <div class="segmented theme-seg" aria-label="Тема"><button data-v="system">Как в Windows</button><button data-v="light">Светлая</button><button data-v="dark">Тёмная</button><button data-v="oled">OLED</button></div></div>
+          </section>
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-download"/></svg>Обновления</h3>
+            <div class="row"><span class="row-title">Версия <span class="version-num" id="set-version"></span></span>
+              <button class="btn" id="upd-btn">Проверить</button></div>
+            <div class="row"><span class="row-title">Проверять обновления<small>Сообщит, когда выйдет новая версия</small></span>
+              <button class="switch" role="switch" data-flag="check_updates" aria-label="Проверять обновления"><span class="switch-knob"></span></button></div>
+            <div class="row"><span class="row-title">Обновлять автоматически<small>Скачает и установит само</small></span>
+              <button class="switch" role="switch" data-flag="auto_update" aria-label="Обновлять автоматически"><span class="switch-knob"></span></button></div>
+          </section>
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-about"/></svg>О программе</h3>
+            <div class="link-grid"><button class="btn" data-href="https://github.com/DenHaIz/Tube_DPI">Tube DPI<svg class="ico" aria-hidden="true"><use href="#i-link"/></svg></button><button class="btn" data-href="https://github.com/bol-van/zapret2">zapret2<svg class="ico" aria-hidden="true"><use href="#i-link"/></svg></button><button class="btn" data-href="https://github.com/Flowseal/zapret-discord-youtube">Flowseal<svg class="ico" aria-hidden="true"><use href="#i-link"/></svg></button><button class="btn" data-href="https://github.com/Flowseal/tg-ws-proxy">tg-ws-proxy<svg class="ico" aria-hidden="true"><use href="#i-link"/></svg></button></div>
+          </section>
         </div>
-      </div>
-      </div>
-
-      <button class="disclosure journal-toggle" data-toggle="journal" aria-expanded="false">Журнал <span class="chev">›</span></button>
-      <div class="group collapse journal-toggle" id="journal"><div class="inner" id="journal-inner"></div></div>
-
-      <button class="disclosure" data-toggle="about" aria-expanded="false">О программе <span class="chev">›</span></button>
-      <div class="group collapse" id="about"><div class="inner">
-        <p class="about">Tube DPI <span id="version"></span></p>
-        <div class="actions">
-          <button class="btn" data-href="https://github.com/DenHaIz/Tube_DPI">Tube DPI</button>
-          <button class="btn" data-href="https://github.com/bol-van/zapret2">zapret2</button>
-          <button class="btn" data-href="https://github.com/Flowseal/zapret-discord-youtube">Flowseal</button>
-          <button class="btn" data-href="https://github.com/Flowseal/tg-ws-proxy">tg-ws-proxy</button>
+        <div class="tab-page" role="tabpanel" id="page-bypass">
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-shield"/></svg>Стратегия</h3>
+            <div class="row"><span class="row-title">Автосмена стратегии<small>Только если обход правда сломался</small></span>
+              <button class="switch" role="switch" data-flag="watchdog" aria-label="Автосмена стратегии"><span class="switch-knob"></span></button></div>
+            <div class="row"><span class="row-title" title="Режим YouTube WS из стратегий Flowseal">Обход для видео<small>Подбирается сам</small></span>
+              <select class="select" id="ws" aria-label="Обход для видео">
+                <option value="ws-disorder">Обычный</option>
+                <option value="ws-disorder2">Усиленный</option>
+                <option value="ws-fake">С фейком</option>
+                <option value="disabled">Выключен</option>
+              </select></div>
+          </section>
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-game"/></svg>Игры</h3>
+            <div class="row row-stack"><span class="row-title">Обход для игр<small>Если игра не подключается к серверам</small></span>
+              <div class="segmented" id="game" aria-label="Обход для игр"><button data-v="disabled">Выкл</button><button data-v="all">TCP и UDP</button><button data-v="tcp">TCP</button><button data-v="udp">UDP</button></div></div>
+            <div class="row"><span class="row-title">Менять стратегию во время игры<small>Без перезапуска обхода, античит не мешает</small></span>
+              <button class="switch" role="switch" id="game-switch" aria-label="Менять стратегию во время игры"><span class="switch-knob"></span></button></div>
+          </section>
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-network"/></svg>Адреса</h3>
+            <div class="row row-stack"><span class="row-title">Обход по IP-адресам<small>Если сайт заблокирован по адресу, а не по имени</small></span>
+              <div class="segmented" id="ipset" aria-label="Обход по IP-адресам"><button data-v="none">Выкл</button><button data-v="loaded">По списку</button><button data-v="any">Все адреса</button></div></div>
+          </section>
         </div>
-      </div>
+        <div class="tab-page" role="tabpanel" id="page-sites">
+          <section class="group">
+            <h3 class="group-head"><svg class="ico" aria-hidden="true"><use href="#i-list"/></svg>Списки сайтов</h3>
+            <button class="row row-btn" data-list="list-general-user.txt"><svg class="ico" aria-hidden="true"><use href="#i-globe"/></svg><span class="row-title">Мои сайты<small>Что ещё открывать через обход</small></span><svg class="ico chev" aria-hidden="true"><use href="#i-right"/></svg></button>
+            <button class="row row-btn" data-list="list-exclude-user.txt"><svg class="ico" aria-hidden="true"><use href="#i-ban"/></svg><span class="row-title">Исключения<small>Сайты, которые обход не трогает</small></span><svg class="ico chev" aria-hidden="true"><use href="#i-right"/></svg></button>
+            <button class="row row-btn" data-list="ipset-exclude-user.txt"><svg class="ico" aria-hidden="true"><use href="#i-network"/></svg><span class="row-title">Исключения по IP<small>Адреса, которые обход не трогает</small></span><svg class="ico chev" aria-hidden="true"><use href="#i-right"/></svg></button>
+            <div class="row"><span class="row-title"><small>Список откроется в Блокноте: по одному сайту в строке. Сохраните и нажмите «Применить».</small></span>
+              <button class="btn" id="lists-apply"><svg class="ico" aria-hidden="true"><use href="#i-check"/></svg>Применить</button></div>
+          </section>
+        </div>
+        <div class="tab-page" role="tabpanel" id="page-journal"><div class="journal-inner" id="journal-inner"></div></div>
       </div>
     </section>
   </div>
 
   <div class="parking" hidden>
     <div class="log-wrap" id="log-wrap">
+      <div class="segmented" id="log-view" aria-label="Что показывать">
+        <button data-v="all">Журнал</button><button data-v="problems">Ошибки</button>
+      </div>
       <pre class="log" id="log"></pre>
-      <div class="actions"><button class="btn" id="log-copy">Скопировать журнал</button><button class="btn" id="report" title="Журнал, настройки и сведения о системе — в файл на рабочем столе и в буфер обмена">Отчёт о проблеме</button></div>
+      <div class="actions"><button class="btn" id="log-copy"><svg class="ico" aria-hidden="true"><use href="#i-copy"/></svg>Скопировать</button><button class="btn" id="log-folder" title="Файлы журнала по дням: хранятся 14 дней"><svg class="ico" aria-hidden="true"><use href="#i-folder"/></svg>Папка журнала</button><button class="btn" id="report" title="Журнал, настройки и сведения о системе — в файл на рабочем столе и в буфер обмена"><svg class="ico" aria-hidden="true"><use href="#i-report"/></svg>Отчёт о проблеме</button></div>
     </div>
   </div>
 
   <!-- Листы для узкого окна. -->
   <div class="backdrop hidden" id="strategy-sheet">
     <div class="sheet" role="dialog" aria-modal="true" aria-label="Стратегия">
-      <button class="icon-btn sheet-close" data-close aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <button class="icon-btn sheet-close" data-close aria-label="Закрыть"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
       <div class="slot" id="sheet-strategies"></div>
     </div>
   </div>
   <div class="backdrop hidden" id="settings-sheet">
     <div class="sheet" role="dialog" aria-modal="true" aria-label="Настройки">
-      <button class="icon-btn sheet-close" data-close aria-label="Закрыть"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      <button class="icon-btn sheet-close" data-close aria-label="Закрыть"><svg class="ico" aria-hidden="true"><use href="#i-x"/></svg></button>
       <div class="slot" id="sheet-settings"></div>
     </div>
   </div>

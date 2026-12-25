@@ -10,6 +10,7 @@ use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 
+use crate::journal::Level;
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation, SetInformationJobObject,
@@ -21,24 +22,6 @@ const LOG_LINES: usize = 400;
 
 pub type Log = Arc<Mutex<VecDeque<String>>>;
 
-/// Копия журнала в файл (%APPDATA%\com.tube.dpi.desktop\tube-dpi.log, новый при каждом запуске):
-/// по нему разбираются сбои у пользователей, когда окно уже закрыто.
-static LOG_FILE: std::sync::OnceLock<Mutex<std::fs::File>> = std::sync::OnceLock::new();
-static STARTED: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
-
-pub fn set_log_file(path: &Path) {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    if let Ok(f) = std::fs::File::create(path) {
-        let _ = LOG_FILE.set(Mutex::new(f));
-    }
-}
-
-/// Файл журнала не растёт больше 4 МБ за запуск (прокси Telegram пишет строку на каждое соединение).
-const LOG_FILE_MAX: u64 = 4 * 1024 * 1024;
-static LOG_FILE_SIZE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
 /// Сколько строк записано в журнал за всё время: служба отдаёт программе только новые строки.
 static LOG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -46,37 +29,43 @@ pub fn log_seq() -> u64 {
     LOG_SEQ.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Строка только в файл журнала (паника: окна и списка строк может уже не быть).
-pub fn file_log(line: &str) {
-    if let Some(f) = LOG_FILE.get() {
-        use std::io::Write;
-        let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-        if let Ok(mut f) = f.lock() {
-            let _ = writeln!(f, "[{t:8.1}] {line}");
-        }
-    }
+pub fn push_log(log: &Log, line: impl Into<String>) {
+    push_level(log, Level::Info, line);
 }
 
-pub fn push_log(log: &Log, line: impl Into<String>) {
+/// Строка журнала: в окно — «ЧЧ:ММ:СС текст» (предупреждения и ошибки — с отметкой), в файл — с датой и уровнем.
+pub fn push_level(log: &Log, level: Level, line: impl Into<String>) {
     let line = line.into();
-    if let Some(f) = LOG_FILE.get() {
-        use std::io::Write;
-        use std::sync::atomic::Ordering;
-        let size = LOG_FILE_SIZE.fetch_add(line.len() as u64 + 12, Ordering::Relaxed);
-        if size < LOG_FILE_MAX {
-            let t = STARTED.get_or_init(std::time::Instant::now).elapsed().as_secs_f32();
-            let _ = writeln!(f.lock().unwrap(), "[{t:8.1}] {line}");
-        } else if size < LOG_FILE_MAX + 4096 {
-            let _ = writeln!(f.lock().unwrap(), "… журнал достиг 4 МБ, дальше — только в окне");
-            LOG_FILE_SIZE.store(LOG_FILE_MAX + 8192, Ordering::Relaxed);
-        }
-    }
+    crate::journal::write(level, &line);
+    push_line(log, format!("{} {}{line}", crate::journal::clock(), level.mark()));
+}
+
+/// Строка журнала службы (уже со временем и отметкой): в окно — как есть, в файл — с пометкой «служба».
+fn push_service_line(log: &Log, line: String) {
+    let level = Level::of_line(&line);
+    crate::journal::write(level, &format!("служба: {}", crate::journal::strip_time(&line).trim_start_matches(['⚠', '✖', ' '])));
+    push_line(log, line);
+}
+
+fn push_line(log: &Log, line: String) {
     let mut l = log.lock().unwrap();
     if l.len() >= LOG_LINES {
         l.pop_front();
     }
     l.push_back(line);
     LOG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Сообщение winws2 об ошибке (остальной его вывод — обычные строки).
+fn winws2_level(line: &str) -> Level {
+    let l = line.to_lowercase();
+    if ["error", "failed", "cannot", "could not", "bad file", "invalid"].iter().any(|w| l.contains(w)) {
+        Level::Error
+    } else if l.contains("warning") {
+        Level::Warn
+    } else {
+        Level::Info
+    }
 }
 
 /// Служебные строки winws2 при каждом запуске (~30 штук: версия, загрузка списков) — в журнал не пишутся.
@@ -209,7 +198,7 @@ impl Engine {
             // обычный запуск одной стратегии: обход важнее смены во время игр.
             let spawned = self.spawn(&paths.bin, &args, id);
             if let Err(e) = &spawned {
-                push_log(&self.log, format!("сборка стратегий: {e}"));
+                push_level(&self.log, Level::Warn, format!("сборка стратегий: {e}"));
             } else {
                 std::thread::sleep(std::time::Duration::from_millis(1200));
             }
@@ -221,7 +210,7 @@ impl Engine {
                 self.switched = false;
                 return Ok(());
             }
-            push_log(&self.log, "сборка стратегий не запустилась — обычный запуск");
+            push_level(&self.log, Level::Warn, "сборка стратегий не запустилась — обычный запуск");
         }
         let args = crate::strategies::build_args(paths, id, opts)?;
         if self.args == args && self.strategy.as_deref() == Some(id) && self.is_running() {
@@ -288,7 +277,7 @@ impl Engine {
         r.last = Some((std::time::Instant::now(), st.clone()));
         if since != u64::MAX {
             for l in lines {
-                push_log(&self.log, l);
+                push_service_line(&self.log, l);
             }
         }
         Some(st)
@@ -320,10 +309,14 @@ impl Engine {
         {
             let log = self.log.clone();
             std::thread::spawn(move || {
-                for line in BufReader::new(out).lines().map_while(Result::ok) {
-                    let line = line.trim_end().to_string();
+                // Не lines(): сообщение Windows не в UTF-8 обрывало бы чтение вместе со всеми следующими строками.
+                let mut reader = BufReader::new(out);
+                let mut raw = Vec::new();
+                while matches!(reader.read_until(b'\n', &mut raw), Ok(n) if n > 0) {
+                    let line = String::from_utf8_lossy(&raw).trim_end().to_string();
+                    raw.clear();
                     if !line.is_empty() && !is_startup_noise(&line) {
-                        push_log(&log, line);
+                        push_level(&log, winws2_level(&line), format!("winws2: {line}"));
                     }
                 }
             });
@@ -376,7 +369,7 @@ impl Engine {
             Some(c) => c.try_wait().ok().flatten(),
         };
         if let Some(status) = exited {
-            push_log(&self.log, format!("winws2 завершился: {status}"));
+            push_level(&self.log, Level::Error, format!("winws2 сам завершился: {status}"));
             self.child = None;
             self.strategy = None;
             return false;

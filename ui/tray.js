@@ -30,7 +30,8 @@ function render() {
   $('status-text').textContent = v.status
   $('status').title = v.status
 
-  check($('bypass'), v.enabled)
+  // Как в окне: подбор сам включит обход, нажатие во время него — остановить и выключить.
+  check($('bypass'), v.enabled || v.picking)
   $('bypass').disabled = !v.elevated
   // Подсказка справа сжимается с многоточием (tray.css) — полное имя стратегии во всплывающей подсказке.
   $('bypass-hint').textContent = v.enabled && !v.picking ? v.strategy : ''
@@ -52,7 +53,7 @@ async function refresh() {
   }
 }
 
-$('bypass').onclick = () => call('set_enabled', { on: !v.enabled })
+$('bypass').onclick = () => call('set_enabled', { on: !(v.enabled || v.picking) })
 $('tg').onclick = () => call('set_flag', { name: 'telegram', value: !v.tg })
 $('open').onclick = () => invoke('tray_open_main')
 $('update').onclick = () => {

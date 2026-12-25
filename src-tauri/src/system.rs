@@ -223,6 +223,23 @@ pub fn vpn_route() -> Option<String> {
     None
 }
 
+/// Метка сети, к которой подключён ПК, — по MAC-адресу шлюза (сам адрес не хранится, только отпечаток). Имя Wi-Fi не
+/// подходит: по кабелю его нет. None — шлюза нет или он не ответил.
+pub fn network_id() -> Option<String> {
+    use sha2::Digest;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetBestRoute, SendARP, MIB_IPFORWARDROW};
+    let mut row: MIB_IPFORWARDROW = unsafe { std::mem::zeroed() };
+    if unsafe { GetBestRoute(u32::from_ne_bytes([8, 8, 8, 8]), 0, &mut row) } != 0 || row.dwForwardNextHop == 0 {
+        return None;
+    }
+    let mut mac = [0u8; 8];
+    let mut len = 6u32;
+    if unsafe { SendARP(row.dwForwardNextHop, 0, mac.as_mut_ptr() as *mut _, &mut len) } != 0 || len != 6 || mac == [0u8; 8] {
+        return None;
+    }
+    Some(hex::encode(&sha2::Sha256::digest([b"tube-dpi:".as_slice(), &mac[..6]].concat())[..6]))
+}
+
 /// Отметки времени TCP нужны части стратегий (service.bat включает их так же).
 pub fn enable_tcp_timestamps() {
     if let Some(s) = run("netsh", &["interface", "tcp", "show", "global"]) {
@@ -570,6 +587,32 @@ fn desktop_user_sid() -> Option<String> {
     SID.get_or_init(|| unsafe { shell_sid() }).clone()
 }
 
+/// Когда в этом сеансе Windows запустился проводник (unix, с): журнал отличает по нему сбой программы от
+/// выключения ПК или выхода из учётной записи.
+pub fn shell_started() -> Option<u64> {
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME};
+    use windows_sys::Win32::System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetShellWindow, GetWindowThreadProcessId};
+    unsafe {
+        let hwnd = GetShellWindow();
+        if hwnd.is_null() {
+            return None;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, &mut pid);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if process.is_null() {
+            return None;
+        }
+        let zero = FILETIME { dwLowDateTime: 0, dwHighDateTime: 0 };
+        let (mut created, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+        let ok = GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) != 0;
+        CloseHandle(process);
+        let ticks = (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        ok.then(|| (ticks / 10_000_000).saturating_sub(11_644_473_600))
+    }
+}
+
 unsafe fn shell_sid() -> Option<String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
@@ -713,6 +756,25 @@ pub fn small_icon_size() -> u32 {
     match unsafe { GetSystemMetrics(SM_CXSMICON) } {
         n if n > 0 => n as u32,
         _ => 16,
+    }
+}
+
+/// Значки окна (заголовок, панель задач, Alt+Tab) — готовым рисунком нужного размера из ресурсов программы. Tauri
+/// отдаёт Windows один большой, и та ужимает его грубо: края получаются рваными. Звать и при смене масштаба экрана.
+pub fn set_window_icons(hwnd: isize, scale: f64) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{LoadImageW, SendMessageW, ICON_BIG, ICON_SMALL, IMAGE_ICON, WM_SETICON};
+    // Номер значка программы, который ставит tauri-build.
+    const APP_ICON: usize = 32512;
+    for (kind, size) in [(ICON_SMALL, 16.0), (ICON_BIG, 32.0)] {
+        let px = (size * scale).round() as i32;
+        unsafe {
+            let icon = LoadImageW(GetModuleHandleW(std::ptr::null()), APP_ICON as *const u16, IMAGE_ICON, px, px, 0);
+            if !icon.is_null() {
+                // Прежний значок не уничтожается: он мог достаться окну от Tauri.
+                SendMessageW(hwnd as _, WM_SETICON, kind as usize, icon as isize);
+            }
+        }
     }
 }
 
@@ -941,7 +1003,7 @@ const RESET_HOSTS: [&str; 12] = [
 /// или без обхода они зависают, и браузер с Discord минуту-две ждут их таймаута, хотя обход уже работает.
 /// Discord — все соединения на 443, браузеры — только к адресам YouTube и Discord (остальные вкладки и загрузки
 /// не трогаются). Возвращает, сколько соединений сброшено.
-pub fn reset_connections(video_host: Option<&str>) -> usize {
+pub fn reset_connections(video_hosts: &[Option<&str>]) -> usize {
     use std::collections::HashSet;
     use std::net::{IpAddr, ToSocketAddrs};
     use windows_sys::Win32::NetworkManagement::IpHelper::{
@@ -951,7 +1013,7 @@ pub fn reset_connections(video_host: Option<&str>) -> usize {
     const AF_INET: u32 = 2;
 
     let mut ips: HashSet<u32> = HashSet::new();
-    for host in RESET_HOSTS.iter().copied().chain(video_host) {
+    for host in RESET_HOSTS.iter().copied().chain(video_hosts.iter().flatten().copied()) {
         if let Ok(addrs) = (host, 443).to_socket_addrs() {
             for a in addrs {
                 if let IpAddr::V4(v4) = a.ip() {
@@ -1015,6 +1077,12 @@ pub fn reset_connections(video_host: Option<&str>) -> usize {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn network_id_is_stable() {
+        assert_eq!(super::network_id(), super::network_id());
+    }
+
     /// Живая проверка на этом ПК: cargo test --lib route_and_games -- --ignored --nocapture
     #[test]
     #[ignore]

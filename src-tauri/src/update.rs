@@ -287,6 +287,11 @@ pub fn run_user_installer(setup: &Path, sha256: &str, minimized: bool) -> anyhow
     Ok(())
 }
 
+/// Папка установленной версии.
+pub fn installed_dir() -> Option<PathBuf> {
+    installed_exe()?.parent().map(Path::to_path_buf)
+}
+
 /// Где стоит установленная версия (после установки) — по записи в «Программах и компонентах».
 fn installed_exe() -> Option<PathBuf> {
     let key = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Tube DPI";

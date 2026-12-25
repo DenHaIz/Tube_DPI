@@ -17,7 +17,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{push_log, Engine, Log};
+use crate::engine::{push_level, push_log, Engine, Log};
+use crate::journal::Level;
 use crate::strategies::{self, IpsetMode, Options, Paths};
 
 pub const SERVICE_NAME: &str = "TubeDPI";
@@ -41,7 +42,11 @@ pub enum Request {
     /// Сменить стратегию без перезапуска winws2 (во время игры с античитом).
     Switch { id: String },
     Stop,
-    Reset { video_host: Option<String> },
+    Reset {
+        video_host: Option<String>,
+        #[serde(default)]
+        video_spare: Option<String>,
+    },
     StopConflicts,
     Ipset { mode: IpsetMode },
     Autostart { on: bool },
@@ -58,6 +63,9 @@ pub struct Status {
     pub seq: u64,
     pub lines: Vec<String>,
     pub updating: Option<String>,
+    /// Почему не вышло последнее обновление.
+    #[serde(default)]
+    pub update_error: Option<String>,
     /// Стратегии сборки с переключателем (пусто — обычный запуск одной стратегии).
     #[serde(default)]
     pub bundle: Vec<String>,
@@ -75,8 +83,9 @@ impl Response {
     fn ok() -> Self {
         Response { ok: true, ..Default::default() }
     }
+    /// Не длиннее 500 знаков: в ошибке может быть присланное клиентом имя стратегии.
     fn err(e: impl ToString) -> Self {
-        Response { ok: false, error: Some(e.to_string()), ..Default::default() }
+        Response { ok: false, error: Some(e.to_string().chars().take(500).collect()), ..Default::default() }
     }
 }
 
@@ -192,10 +201,20 @@ struct Service {
     engine: Mutex<Engine>,
     log: Log,
     updating: Mutex<Option<String>>,
+    update_error: Mutex<Option<String>>,
 }
 
 fn slog(log: &Log, line: impl Into<String>) {
     push_log(log, line);
+}
+
+fn serr(log: &Log, line: impl Into<String>) {
+    push_level(log, Level::Error, line);
+}
+
+/// Папка журнала службы: рядом с движком — писать может только служба, читать — все.
+pub fn journal_dir(engine: &std::path::Path) -> PathBuf {
+    engine.join("journal")
 }
 
 fn engine_dir() -> PathBuf {
@@ -226,6 +245,7 @@ impl Service {
             lines,
             bundle,
             updating: self.updating.lock().unwrap().clone(),
+            update_error: self.update_error.lock().unwrap().clone(),
         }
     }
 
@@ -238,9 +258,13 @@ impl Service {
                 }
                 // Списки пользователя могли удалить — без них winws2 не запустится ни с одной стратегией.
                 strategies::ensure_user_lists(&self.paths);
-                match self.engine.lock().unwrap().start_local(&self.paths, &id, &options, &prefer) {
+                let res = self.engine.lock().unwrap().start_local(&self.paths, &id, &options, &prefer);
+                match res {
                     Ok(()) => Response::ok(),
-                    Err(e) => Response::err(e),
+                    Err(e) => {
+                        serr(&self.log, format!("не запустилась {id}: {e}"));
+                        Response::err(e)
+                    }
                 }
             }
             Request::Switch { id } => {
@@ -256,11 +280,13 @@ impl Service {
                 self.engine.lock().unwrap().stop();
                 Response::ok()
             }
-            Request::Reset { video_host } => {
-                let host = video_host.filter(|h| h.len() < 256 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-'));
-                Response { ok: true, count: Some(crate::system::reset_connections(host.as_deref())), ..Default::default() }
+            Request::Reset { video_host, video_spare } => {
+                let valid = |h: &String| h.len() < 256 && h.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-');
+                let (main, spare) = (video_host.filter(valid), video_spare.filter(valid));
+                Response { ok: true, count: Some(crate::system::reset_connections(&[main.as_deref(), spare.as_deref()])), ..Default::default() }
             }
             Request::StopConflicts => {
+                slog(&self.log, "останавливаю другие обходчики");
                 let own = self.engine.lock().unwrap().pid();
                 crate::system::stop_conflicts(own);
                 Response::ok()
@@ -280,13 +306,21 @@ impl Service {
                         return Response::ok();
                     }
                     *u = Some("Скачиваю обновление…".into());
+                    *self.update_error.lock().unwrap() = None;
                 }
                 let me = self.clone();
                 tokio::runtime::Handle::current().spawn(async move {
-                    if let Err(e) = me.update(show).await {
-                        slog(&me.log, format!("обновление: {e}"));
-                        *me.updating.lock().unwrap() = None;
-                    }
+                    // Удалось — помощник через секунды остановит эту службу. Не остановил за 10 минут — он не справился.
+                    let e = match me.update(show).await {
+                        Err(e) => e.to_string(),
+                        Ok(()) => {
+                            tokio::time::sleep(Duration::from_secs(600)).await;
+                            "установщик не закончил работу".into()
+                        }
+                    };
+                    serr(&me.log, format!("обновление: {e}"));
+                    *me.update_error.lock().unwrap() = Some(e);
+                    *me.updating.lock().unwrap() = None;
                 });
                 Response::ok()
             }
@@ -347,11 +381,14 @@ async fn serve(svc: Arc<Service>, stop: tokio::sync::watch::Receiver<bool>, name
             r = server.connect() => {
                 if let Err(e) = r {
                     // Сбой одного соединения не останавливает службу: новый экземпляр канала вместо прежнего.
-                    slog(&svc.log, format!("канал: {e}"));
+                    serr(&svc.log, format!("канал: {e}"));
                     server = loop {
                         match create(false) {
                             Ok(s) => break s,
-                            Err(_) => tokio::time::sleep(Duration::from_millis(500)).await,
+                            Err(_) => tokio::select! {
+                                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                _ = stop.changed() => return Ok(()),
+                            },
                         }
                     };
                     continue;
@@ -364,15 +401,21 @@ async fn serve(svc: Arc<Service>, stop: tokio::sync::watch::Receiver<bool>, name
         server = loop {
             match create(false) {
                 Ok(s) => break s,
-                Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+                // Команда остановки действует и тогда, когда все экземпляры заняты.
+                Err(_) => tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+                    _ = stop.changed() => return Ok(()),
+                },
             }
         };
         let svc = svc.clone();
         tokio::spawn(async move {
-            let (read, mut write) = tokio::io::split(client);
-            let mut reader = tokio::io::BufReader::new(read).take(64 * 1024);
+            let mut client = client;
             let mut line = String::new();
-            let res = tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await;
+            let res = {
+                let mut reader = tokio::io::BufReader::new(&mut client).take(64 * 1024);
+                tokio::time::timeout(Duration::from_secs(5), reader.read_line(&mut line)).await
+            };
             let resp = match res {
                 Ok(Ok(n)) if n > 0 => match serde_json::from_str::<Request>(line.trim()) {
                     Ok(req) => {
@@ -385,8 +428,14 @@ async fn serve(svc: Arc<Service>, stop: tokio::sync::watch::Receiver<bool>, name
             };
             if let Ok(mut out) = serde_json::to_string(&resp) {
                 out.push('\n');
-                let _ = write.write_all(out.as_bytes()).await;
-                let _ = write.flush().await;
+                // Клиент, который не читает ответ, не должен держать экземпляр канала: через 5 с он отключается.
+                let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                    client.write_all(out.as_bytes()).await?;
+                    client.flush().await?;
+                    client.read(&mut [0u8; 16]).await
+                })
+                .await;
+                let _ = client.disconnect();
             }
         });
     }
@@ -397,17 +446,17 @@ fn new_service() -> Arc<Service> {
     strategies::ensure_user_lists(&paths);
     let log: Log = Arc::new(Mutex::new(VecDeque::new()));
     let strategies = strategies::list(&paths).into_iter().map(|s| s.id).collect();
-    Arc::new(Service { engine: Mutex::new(Engine::new(log.clone())), paths, strategies, log, updating: Mutex::new(None) })
+    Arc::new(Service { engine: Mutex::new(Engine::new(log.clone())), paths, strategies, log, updating: Mutex::new(None), update_error: Mutex::new(None) })
 }
 
 /// Работа службы до команды остановки: подготовка системы и канал.
 fn run_service(stop: tokio::sync::watch::Receiver<bool>) -> bool {
     // Тот же криптопровайдер rustls, что у программы: служба сама скачивает обновления с GitHub.
-    #[allow(deprecated)]
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    crate::checks::install_tls();
     // Журнал службы — ещё и в файл рядом с движком (читать могут все, писать — только служба): его кладёт
     // в «Отчёт о проблеме» программа пользователя, туда же попадает паника службы.
-    crate::engine::set_log_file(&engine_dir().join("service.log"));
+    crate::journal::init(&journal_dir(&engine_dir()), "service");
+    let _ = std::fs::remove_file(engine_dir().join("service.log")); // до 1.3
     let svc = new_service();
     slog(&svc.log, format!("служба Tube DPI {} запущена", env!("CARGO_PKG_VERSION")));
     // Драйвер WinDivert остался загруженным, а его файла уже нет (удалили, обновили папку) — с таким не
@@ -418,17 +467,24 @@ fn run_service(stop: tokio::sync::watch::Receiver<bool>) -> bool {
     crate::system::enable_tcp_timestamps();
     crate::system::remove_old_webview_dir();
     // Файлы прошлого обновления (установщик, помощник) — через минуту, когда помощник точно закончил.
-    std::thread::spawn(|| {
+    let svc3 = svc.clone();
+    std::thread::spawn(move || {
         std::thread::sleep(Duration::from_secs(60));
-        crate::update::cleanup();
+        // Уже скачивается новое — его файлы в той же папке.
+        let updating = svc3.updating.lock().unwrap();
+        if updating.is_none() {
+            crate::update::cleanup();
+        }
     });
     let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().expect("tokio");
     let svc2 = svc.clone();
     let res = rt.block_on(serve(svc2, stop, PIPE));
     if let Err(e) = &res {
-        slog(&svc.log, format!("канал службы не создан: {e}"));
+        serr(&svc.log, format!("канал службы не создан: {e}"));
     }
     svc.engine.lock().unwrap().stop();
+    slog(&svc.log, "служба остановлена");
+    crate::journal::flush();
     res.is_ok()
 }
 
@@ -478,6 +534,12 @@ pub fn install() -> anyhow::Result<()> {
         ServiceStartType, ServiceType,
     };
     use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+    // Папку вне Program Files обычно может менять любой пользователь — подменённый там файл служба запустила бы с правами
+    // SYSTEM. Такая установка работает без службы, с запросом прав при запуске.
+    if !crate::system::in_program_files() {
+        uninstall();
+        anyhow::bail!("установлено не в Program Files — без службы");
+    }
     let exe = std::env::current_exe()?;
     let exe = PathBuf::from(exe.to_string_lossy().trim_start_matches(r"\\?\"));
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
@@ -617,6 +679,7 @@ mod tests {
             engine: Mutex::new(Engine::new(Arc::new(Mutex::new(VecDeque::new())))),
             log: Arc::new(Mutex::new(VecDeque::new())),
             updating: Mutex::new(None),
+            update_error: Mutex::new(None),
         });
         let (tx, rx) = tokio::sync::watch::channel(false);
         let rt = tokio::runtime::Runtime::new().unwrap();
@@ -637,5 +700,51 @@ mod tests {
         let bad = ask(&Request::Start { id: "../../evil".into(), options: Options::default(), prefer: vec![] });
         assert!(!bad.ok);
         let _ = tx.send(true);
+    }
+
+    /// Клиенты заняли все экземпляры канала и не читают ответов: служба отключает их и слышит остановку.
+    #[test]
+    fn silent_clients_do_not_block_pipe() {
+        let name = format!(r"\\.\pipe\TubeDPI-test-busy-{}", std::process::id());
+        let svc = Arc::new(Service {
+            paths: Paths::new(std::path::Path::new("engine-missing")),
+            strategies: vec![],
+            engine: Mutex::new(Engine::new(Arc::new(Mutex::new(VecDeque::new())))),
+            log: Arc::new(Mutex::new(VecDeque::new())),
+            updating: Mutex::new(None),
+            update_error: Mutex::new(None),
+        });
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let name2 = name.clone();
+        let server = rt.spawn(async move { serve(svc, rx, &name2).await });
+        std::thread::sleep(Duration::from_millis(200));
+        let line = serde_json::to_string(&Request::Switch { id: "x".repeat(65_000) }).unwrap() + "\n";
+        let fill = || {
+            let mut held = Vec::new();
+            for _ in 0..200 {
+                match open_pipe(&name) {
+                    Ok(mut p) => {
+                        let _ = p.write_all(line.as_bytes());
+                        held.push(p);
+                    }
+                    Err(_) if held.len() >= 32 => break,
+                    Err(_) => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+            held
+        };
+        let held = fill();
+        assert!(held.len() >= 32);
+        std::thread::sleep(Duration::from_millis(6500));
+        let mut pipe = open_pipe(&name).expect("канал снова свободен");
+        pipe.write_all(b"{\"cmd\":\"status\",\"since\":0}\n").unwrap();
+        let mut answer = String::new();
+        BufReader::new(pipe).read_line(&mut answer).unwrap();
+        assert!(answer.contains("\"ok\":true"));
+        let _held2 = fill();
+        let _ = tx.send(true);
+        rt.block_on(async { tokio::time::timeout(Duration::from_secs(2), server).await }).expect("служба услышала остановку").unwrap().unwrap();
+        drop(held);
     }
 }

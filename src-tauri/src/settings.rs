@@ -5,7 +5,38 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use crate::guard::Trust;
 use crate::strategies::Options;
+
+/// Что работало в одной сети: дома и на работе провайдеры фильтруют по-разному, и стратегии подходят разные.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkMemo {
+    pub strategy: Option<String>,
+    pub youtube_ws: crate::strategies::YoutubeWs,
+    pub good: Vec<String>,
+    pub trust: HashMap<String, Trust>,
+    pub video_host: Option<String>,
+    pub video_spare: Option<String>,
+    /// Когда были в этой сети (unix, с): хранятся последние NETWORKS_MAX.
+    pub seen: u64,
+}
+
+const NETWORKS_MAX: usize = 12;
+
+/// Стратегии, с которыми YouTube и Discord работали у двух разных провайдеров (проверено браузером 25.12.2026), —
+/// с них начинается первый подбор.
+const FIRST: [&str; 9] = [
+    "general (ALT13)",
+    "general (ALT7)",
+    "general (ALT9)",
+    "general (FAKE TLS AUTO ALT)",
+    "general (ALT5)",
+    "general (EXP)",
+    "general (SIMPLE FAKE)",
+    "general (ALT14)",
+    "general (ALT11)",
+];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
@@ -25,9 +56,18 @@ pub struct Settings {
     pub auto_update: bool,
     /// Последние удачные стратегии (новые первыми) — с них начинается подбор.
     pub good: Vec<String>,
+    /// Как долго стратегии работают в этой сети: проверенную сторож без веских причин не меняет (guard.rs).
+    pub trust: HashMap<String, Trust>,
     /// Время последнего провала стратегии (unix, с) — такие уходят в конец очереди на сутки.
     pub failed_at: HashMap<String, u64>,
+    /// Видеоузлы YouTube этой сети: основной (кэш провайдера) и запасной (Google за рубежом).
     pub video_host: Option<String>,
+    pub video_spare: Option<String>,
+    /// Результаты прежних проверок пересмотрены (см. `migrate`).
+    pub ws_rechecked: bool,
+    /// Сеть, к которой ПК подключён сейчас (system::network_id), и настройки для каждой знакомой сети.
+    pub network: Option<String>,
+    pub networks: HashMap<String, NetworkMemo>,
     /// Тема окна: system (как в Windows), light, dark или oled.
     pub theme: String,
     /// Запуск вместе с Windows включён: задача планировщика восстанавливается, если её удалило переустановка.
@@ -51,8 +91,13 @@ impl Default for Settings {
             check_updates: true,
             auto_update: false,
             good: Vec::new(),
+            trust: HashMap::new(),
             failed_at: HashMap::new(),
             video_host: None,
+            video_spare: None,
+            ws_rechecked: false,
+            network: None,
+            networks: HashMap::new(),
             theme: "system".into(),
             autostart: false,
             ipset: None,
@@ -109,6 +154,65 @@ impl Settings {
         }
     }
 
+    /// До 1.3 проверка принимала намеренный первый обрыв YouTube WS за сбой: подбор выключал обход для видео и
+    /// отмечал рабочие стратегии провалившимися. Один раз вернуть режим по умолчанию и забыть эти провалы.
+    pub fn migrate(&mut self) -> bool {
+        if self.ws_rechecked {
+            return false;
+        }
+        self.ws_rechecked = true;
+        let mut changed = !self.failed_at.is_empty();
+        self.failed_at.clear();
+        if self.options.youtube_ws == crate::strategies::YoutubeWs::Disabled {
+            self.options.youtube_ws = Options::default().youtube_ws;
+            changed = true;
+        }
+        changed
+    }
+
+    /// Перейти в сеть `id`: запомнить настройки прежней, вернуть настройки новой. true — здесь уже были. В незнакомой
+    /// сети стратегия остаётся (обычно подходит), а провалы и видеоузлы прежней сети забываются.
+    pub fn enter_network(&mut self, id: &str) -> bool {
+        let memo = NetworkMemo {
+            strategy: self.strategy.clone(),
+            youtube_ws: self.options.youtube_ws,
+            good: self.good.clone(),
+            trust: self.trust.clone(),
+            video_host: self.video_host.clone(),
+            video_spare: self.video_spare.clone(),
+            seen: now(),
+        };
+        let Some(old) = self.network.replace(id.to_string()) else { return false };
+        self.networks.insert(old, memo);
+        self.failed_at.clear();
+        let known = match self.networks.remove(id) {
+            Some(m) => {
+                self.strategy = m.strategy.or(self.strategy.take());
+                self.options.youtube_ws = m.youtube_ws;
+                self.good = m.good;
+                self.trust = m.trust;
+                self.video_host = m.video_host;
+                self.video_spare = m.video_spare;
+                true
+            }
+            None => {
+                self.trust.clear();
+                self.video_host = None;
+                self.video_spare = None;
+                false
+            }
+        };
+        while self.networks.len() > NETWORKS_MAX {
+            let Some(oldest) = self.networks.iter().min_by_key(|(_, m)| m.seen).map(|(k, _)| k.clone()) else { break };
+            self.networks.remove(&oldest);
+        }
+        known
+    }
+
+    pub fn stable(&self, id: &str) -> bool {
+        self.trust.get(id).is_some_and(Trust::stable)
+    }
+
     pub fn mark_good(&mut self, id: &str) {
         self.good.retain(|s| s != id);
         self.good.insert(0, id.to_string());
@@ -120,11 +224,22 @@ impl Settings {
         self.failed_at.insert(id.to_string(), now());
     }
 
-    /// Порядок подбора: удачные раньше, свежие провалы (за сутки) в конце.
+    /// Кого пробовать вместо работающей, но не полностью: сначала FIRST — удачные раньше могли болеть тем же.
+    pub fn alternatives(&self, all: &[String]) -> Vec<String> {
+        let order = self.order(all);
+        let mut out: Vec<String> = FIRST.iter().map(|s| s.to_string()).filter(|s| all.contains(s)).collect();
+        out.extend(order.into_iter().filter(|s| !FIRST.contains(&s.as_str())));
+        out.retain(|s| self.strategy.as_ref() != Some(s));
+        out
+    }
+
+    /// Порядок подбора: удачные раньше, затем FIRST, свежие провалы (за сутки) в конце.
     pub fn order(&self, all: &[String]) -> Vec<String> {
         let day_ago = now().saturating_sub(24 * 3600);
-        let mut out: Vec<String> = self.good.iter().filter(|g| all.contains(g)).cloned().collect();
         let recent_fail = |s: &String| self.failed_at.get(s).is_some_and(|t| *t > day_ago);
+        let mut out: Vec<String> = self.good.iter().filter(|g| all.contains(g) && !recent_fail(g)).cloned().collect();
+        let first: Vec<String> = FIRST.iter().map(|s| s.to_string()).filter(|s| all.contains(s) && !out.contains(s) && !recent_fail(s)).collect();
+        out.extend(first);
         let fresh: Vec<String> = all.iter().filter(|s| !out.contains(s) && !recent_fail(s)).cloned().collect();
         out.extend(fresh);
         let rest: Vec<String> = all.iter().filter(|s| !out.contains(s)).cloned().collect();
@@ -140,6 +255,37 @@ pub fn now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Дом → работа → дом: у каждой сети своя стратегия и свой режим видео.
+    #[test]
+    fn each_network_keeps_its_strategy() {
+        use crate::strategies::YoutubeWs;
+        let mut s = Settings { strategy: Some("a".into()), good: vec!["a".into()], ..Default::default() };
+        assert!(!s.enter_network("home") && s.strategy.as_deref() == Some("a"));
+        assert!(!s.enter_network("work"));
+        assert_eq!(s.strategy.as_deref(), Some("a"));
+        s.strategy = Some("b".into());
+        s.options.youtube_ws = YoutubeWs::WsFake;
+        s.mark_failed("c");
+        assert!(s.enter_network("home"));
+        assert!(s.strategy.as_deref() == Some("a") && s.options.youtube_ws == Options::default().youtube_ws && s.failed_at.is_empty());
+        assert!(s.enter_network("work"));
+        assert!(s.strategy.as_deref() == Some("b") && s.options.youtube_ws == YoutubeWs::WsFake);
+        for i in 0..40 {
+            s.enter_network(&i.to_string());
+        }
+        assert!(s.networks.len() <= NETWORKS_MAX);
+    }
+
+    #[test]
+    fn migrate_restores_ws_once() {
+        let mut s: Settings = serde_json::from_str(r#"{"strategy":"general (ALT13)","options":{"youtube_ws":"disabled"},"failed_at":{"a":1}}"#).unwrap();
+        assert!(s.migrate());
+        assert!(s.failed_at.is_empty() && s.options.youtube_ws == Options::default().youtube_ws);
+        s.options.youtube_ws = crate::strategies::YoutubeWs::Disabled;
+        assert!(!s.migrate());
+        assert!(s.options.youtube_ws == crate::strategies::YoutubeWs::Disabled);
+    }
 
     #[test]
     fn order_good_first_failed_last() {

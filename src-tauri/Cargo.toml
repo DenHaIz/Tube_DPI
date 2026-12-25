@@ -1,6 +1,6 @@
 [package]
 name = "tube-dpi"
-version = "1.2.0"
+version = "1.3.0"
 description = "Tube DPI — обход блокировок YouTube, Discord и Telegram для Windows"
 authors = ["DenHaIz"]
 license = "MIT"
@@ -8,7 +8,7 @@ edition = "2021"
 
 [lib]
 name = "tube_dpi_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -22,7 +22,7 @@ serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "gzip", "json", "stream"] }
 anyhow = "1"
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 regex = "1"
 sha2 = "0.10"
 hex = "0.4"
@@ -36,6 +36,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Com",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
     "Win32_System_Threading",
     "Win32_NetworkManagement_IpHelper",
     "Win32_NetworkManagement_Ndis",
@@ -44,6 +45,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Security_Authorization",
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
+    "Win32_System_Time",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_DataExchange",

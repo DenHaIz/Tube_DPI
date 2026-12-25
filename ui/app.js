@@ -1,4 +1,4 @@
-// Интерфейс Tube DPI: состояние берётся из Rust раз в секунду (get_state), действия — через invoke.
+// Интерфейс Tube DPI: состояние опрашивается у Rust (get_state, см. schedule), действия — через invoke.
 // Раскладка зависит от размера окна: чем оно больше, тем больше скрытого в листах выходит на экран.
 const { invoke } = window.__TAURI__.core
 
@@ -6,12 +6,34 @@ const $ = (id) => document.getElementById(id)
 let state = null
 let conflicts = []
 
-const CHECKS = [
-  { id: 'youtube', title: 'YouTube' },
-  { id: 'video', title: 'Видео' },
-  { id: 'thumbs', title: 'Превью' },
-  { id: 'discord', title: 'Discord' }
+// Проверки — по сервисам: сразу видно, что не так у YouTube, а что у Discord.
+const SERVICES = [
+  { id: 'youtube', title: 'YouTube', icon: 'youtube', checks: [['youtube', 'Сайт'], ['video', 'Видео'], ['thumbs', 'Превью']] },
+  { id: 'discord', title: 'Discord', icon: 'discord', checks: [['discord', 'Вход'], ['files', 'Файлы'], ['voice', 'Голос']] }
 ]
+
+// Значок из набора (index.html, .sprite).
+function icon(name, cls) {
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+  svg.setAttribute('class', cls ? `ico ${cls}` : 'ico')
+  svg.setAttribute('aria-hidden', 'true')
+  const use = document.createElementNS('http://www.w3.org/2000/svg', 'use')
+  use.setAttribute('href', `#i-${name}`)
+  svg.append(use)
+  return svg
+}
+const setIcon = (svg, name) => {
+  const use = svg.querySelector('use')
+  if (use.getAttribute('href') !== `#i-${name}`) use.setAttribute('href', `#i-${name}`)
+}
+// Кнопка со значком: надпись меняется отдельно от него.
+function setButton(b, name, text) {
+  setIcon(b.querySelector('.ico'), name)
+  const span = b.querySelector('span')
+  if (span.textContent !== text) span.textContent = text
+}
+// Прошлый провал ещё в силе (подбор откладывает такие стратегии в конец на сутки).
+const failedLately = (s, id) => (s.settings.failed_at[id] || 0) * 1000 > Date.now() - 24 * 3600 * 1000
 
 // Сообщения поверх окна: больше двух сразу не показывается (старое уходит), иначе стопка закрывала бы кнопки.
 const MAX_TOASTS = 2
@@ -41,13 +63,39 @@ function toast(text) {
   }, 4000)
 }
 
-async function call(cmd, args) {
+// Ошибки самого окна — в журнал программы: консоли у пользователя нет. Одна и та же — один раз за сеанс.
+const logged = new Set()
+function logError(text) {
+  if (logged.has(text) || logged.size > 50) return
+  logged.add(text)
+  invoke('ui_error', { text }).catch(() => {})
+}
+window.addEventListener('error', (e) => logError(`${e.message} (${(e.filename || '').split('/').pop()}:${e.lineno})`))
+window.addEventListener('unhandledrejection', (e) => {
+  // Отказ команды уже записан и показан в call().
+  if (e.reason instanceof Error) logError(e.reason.message)
+})
+
+// Действие. optimistic — сразу показать ожидаемый результат, не дожидаясь службы (переключатель двигается под
+// пальцем); не вышло — refresh вернёт как есть. Опрос, начатый до нажатия, уже устарел и не применяется.
+let starting = 0
+async function call(cmd, args, optimistic) {
+  applied = ++asked
+  lastJson = ''
+  starting++
+  if (optimistic) {
+    optimistic(state)
+    render()
+  }
   try {
     return await invoke(cmd, args)
   } catch (e) {
     toast(String(e))
+    logError(`${cmd}: ${e}`)
     throw e
   } finally {
+    starting--
+    lastJson = ''
     await refresh()
   }
 }
@@ -63,29 +111,29 @@ function place(node, slot) {
   if (node.parentElement !== slot) slot.appendChild(node)
 }
 
-// Влезает ли содержимое колонки. slack — запас для того, чего ещё нет на экране: показанное не убирается,
-// пока помещается, а новое появляется с запасом — у границы ничего не мигает туда-сюда при изменении окна.
-function overflows(col, slack = 0) {
-  if (!slack) return col.scrollHeight > col.clientHeight + 1
-  // scrollHeight не меньше высоты колонки — запас проверяется на колонке, временно ниже на slack.
-  const h = col.clientHeight
-  col.style.maxHeight = `${h - slack}px`
-  const over = col.scrollHeight > col.clientHeight + 1
+// На сколько пикселей содержимое колонки не помещается (0 — помещается). slack — запас для того, чего ещё нет на
+// экране: показанное не убирается, пока помещается, а новое появляется с запасом — у границы ничего не мигает.
+const SLACK = 16
+// По offsetTop, а не scrollHeight: карточки, которые сейчас едут (transform), его не увеличивают.
+function excess(col, slack = 0) {
+  const last = [...col.children].findLast((el) => el.offsetHeight)
+  if (!last) return 0
+  const over = () => Math.max(0, last.offsetTop + last.offsetHeight + 2 - col.clientHeight - 1)
+  if (!slack) return over()
+  // Последняя карточка может тянуться до низа — запас проверяется на колонке, временно ниже на slack.
+  col.style.maxHeight = `${col.clientHeight - slack}px`
+  const n = over()
   col.style.maxHeight = ''
-  return over
+  return n
 }
 
-// Плавный переезд: запомнить места карточек до перестройки и перевезти их на новые. Только сдвиг (transform:
-// translate), без масштаба — раньше карточки растягивались вместе с текстом, и он выглядел кривым.
 const reduceMotion = matchMedia('(prefers-reduced-motion: reduce)')
-const animated = () => [...document.querySelectorAll('.card:not(.hidden), .col > .panel, .slot-card > .panel, #quick .row:not(.hidden)')]
 
 // Ширина колонки — в rem (шрифт растёт с окном): три колонки появляются, только когда каждой хватает места.
 // У границ — запас 2rem в обе стороны, чтобы раскладка не переключалась туда-сюда при медленном изменении окна.
 const COL = 26
 function pickMode(prev) {
-  const rem = parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
-  const w = window.innerWidth / rem
+  const w = window.innerWidth / rem()
   const medium = 2 * COL + 3
   const wide = 3 * COL + 4
   const hold = prev ? 2 : 0
@@ -100,48 +148,105 @@ function structure() {
     [...document.querySelectorAll('.quick-extra')].map((r) => (r.classList.contains('hidden') ? 0 : 1)).join(''), $('quick').classList.contains('hidden')].join('|')
 }
 
-let layoutKey = ''
-let structureKey = ''
-// mutate — изменение страницы, которое сдвигает карточки (появилась или ушла плашка): карточки переезжают
-// плавно с прежних мест, а не прыгают.
-function layout(mutate) {
-  // Перестройка — с плавным переездом; если раскладка та же, только пересчёт без анимации.
+// Плавный переезд: запомнить места карточек до перестройки и перевезти их на новые. Только сдвиг, без масштаба
+// (текст не искажается). Выросшая карточка раскрывается вместе с отъездом нижних — они её не накрывают.
+const MOVE = { duration: 300, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' }
+const moving = new Map()
+const animated = () => [...document.querySelectorAll('.col .card:not(.hidden), .col > .panel, .slot-card > .panel, .col .main-card > :not(.hidden), #quick .row:not(.hidden)')]
+const boxes = (items) => new Map(items.map((el) => [el, el.getBoundingClientRect()]))
+function play(el, frames, options) {
+  const a = el.animate(frames, options)
+  moving.set(el, a)
+  const done = () => { if (moving.get(el) === a) moving.delete(el) }
+  a.onfinish = done
+  a.oncancel = done
+}
+function slide(before, still) {
+  // Прежний переезд ещё шёл: before снят вместе с ним, а новые места нужны настоящие.
+  for (const a of [...moving.values()]) a.cancel()
   const items = animated()
-  const before = new Map(items.map((el) => [el, el.getBoundingClientRect()]))
-  if (mutate) mutate()
-  doLayout()
-  const key = structure()
-  if (key === structureKey && !mutate) return
-  const first = !structureKey
-  structureKey = key
-  if (first || reduceMotion.matches) return
-  for (const el of animated()) {
-    const b = el.getBoundingClientRect()
-    if (!b.width || el.offsetParent === null) continue
+  const after = boxes(items)
+  const plan = []
+  const fresh = []
+  for (const el of items) {
+    const b = after.get(el)
+    if (!b.width) continue
     const a = before.get(el)
+    // Часть карточки едет вместе с ней — двигать только на разницу внутри карточки.
+    const card = el.parentElement.closest('.card')
+    const ca = card && before.get(card)
+    const cb = card && after.get(card)
     if (!a || !a.width) {
-      el.animate([{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], { duration: 320, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
+      // Новая карточка — целиком (её части отдельно не появляются) и когда соседние уже отъехали.
+      if (!card || ca?.width) fresh.push(el)
       continue
     }
-    const dx = a.left - b.left
-    const dy = a.top - b.top
-    if (Math.abs(dx) < 1 && Math.abs(dy) < 1) continue
-    el.animate([{ transform: `translate(${dx}px, ${dy}px)` }, { transform: 'none' }], { duration: 420, easing: 'cubic-bezier(0.32, 0.72, 0, 1)' })
+    // Окно растягивают: места меняются каждый кадр, переезд отставал бы от них и карточки накрывали бы друг друга.
+    if (still) continue
+    const dx = a.left - b.left - (ca?.width ? ca.left - cb.left : 0)
+    const dy = a.top - b.top - (ca?.width ? ca.top - cb.top : 0)
+    const grown = el.classList.contains('card') && Math.abs(a.width - b.width) < 24 ? b.height - a.height : 0
+    if (Math.abs(dx) < 1 && Math.abs(dy) < 1 && grown < 1) continue
+    const from = { transform: `translate(${dx}px, ${dy}px)` }
+    const to = { transform: 'none' }
+    if (grown >= 1) {
+      const r = getComputedStyle(el).borderRadius
+      from.clipPath = `inset(0 0 ${grown}px 0 round ${r})`
+      to.clipPath = `inset(0 0 0 0 round ${r})`
+    }
+    plan.push([el, [from, to], MOVE])
   }
+  for (const [el, frames, options] of plan) play(el, frames, options)
+  const appear = { duration: 200, delay: plan.length ? 210 : 0, easing: 'ease-out', fill: 'backwards' }
+  for (const el of fresh) play(el, [{ opacity: 0, transform: 'translateY(6px)' }, { opacity: 1, transform: 'none' }], appear)
 }
-function doLayout() {
-  // Перестановка карточек сбрасывает прокрутку (журнал, списки) — запомнить и вернуть.
-  const scrolled = [...document.querySelectorAll('.col, .col *, .sheet, .sheet *')].filter((e) => e.scrollTop > 0).map((e) => [e, e.scrollTop])
+
+let structureKey = ''
+let resizing = false
+// mutate — изменение страницы, которое сдвигает карточки (плашка, проверки, кнопки Telegram): они переезжают
+// плавно с прежних мест, а не прыгают. exact — пересчитать раскладку, даже если она вряд ли изменится.
+function layout(mutate, exact) {
+  const before = reduceMotion.matches || !structureKey ? null : boxes(animated())
+  if (mutate) mutate()
+  if (exact || !stillFits()) doLayout(exact)
+  const key = structure()
+  if (key === structureKey && !mutate) return
+  structureKey = key
+  if (before) slide(before, resizing)
+}
+
+// Прошлый расчёт ещё верен: всё помещается, и места не прибавилось настолько, чтобы вошло что-то ещё. Полный расчёт
+// переставляет карточки и дорог (10 мс), а этот — одно измерение: окно растягивается без рывков.
+let fit = null
+const rem = () => parseFloat(getComputedStyle(document.documentElement).fontSize) || 16
+function mainHeight() {
+  let h = 0
+  for (const el of $('col-main').children) if (el.id !== 'journal-card' && el.offsetHeight) h += el.offsetHeight + 12
+  return h
+}
+function stillFits() {
+  const main = $('col-main')
+  if (!fit || pickMode(document.body.dataset.layout) !== document.body.dataset.layout || rem() !== fit.rem) return false
+  if (excess(main)) return false
+  return main.clientHeight - fit.height - (mainHeight() - fit.content) < fit.missing
+}
+
+// Что листается: перестановка карточек сбрасывает прокрутку — запомнить и вернуть.
+const SCROLLERS = '.col, .sheet > .slot, .strategies, #panel-settings, #log'
+function doLayout(exact) {
+  const scrolled = [...document.querySelectorAll(SCROLLERS)].filter((e) => e.scrollTop > 0).map((e) => [e, e.scrollTop])
   const log = $('log')
   const logAtBottom = log.scrollHeight > log.clientHeight && log.scrollTop + log.clientHeight >= log.scrollHeight - 8
   try {
-    arrange()
+    arrange(exact)
   } finally {
     for (const [e, top] of scrolled) if (e.scrollTop !== top) e.scrollTop = top
     if (logAtBottom) log.scrollTop = log.scrollHeight
   }
 }
-function arrange() {
+// Высота панелей при этой ширине колонки: заведомо не влезающая не примеряется (это перестановка сотен элементов).
+const needs = new Map()
+function arrange(exact) {
   const body = document.body
   const prev = body.dataset.layout
   const mode = pickMode(prev)
@@ -153,7 +258,27 @@ function arrange() {
   const hadSettings = had(panels.settings, $('slot-settings-main'))
   const hadJournal = body.dataset.journal === 'card'
   const shownRows = new Set([...document.querySelectorAll('.quick-extra:not(.hidden)')])
-  const SLACK = 16
+  // Меньше всего не хватило, чтобы вошло что-то ещё (stillFits).
+  let missing = Infinity
+  const tooBig = (shown) => {
+    const over = excess(main, shown ? 0 : SLACK)
+    if (over) missing = Math.min(missing, over + (shown ? SLACK : 0))
+    return over > 0
+  }
+  const fitsPanel = (panel, slot, shown) => {
+    const size = `${main.clientWidth}|${rem()}`
+    const known = needs.get(panel)
+    if (!exact && !shown && known?.size === size) {
+      const over = mainHeight() + known.height - main.clientHeight
+      if (over > 40) {
+        missing = Math.min(missing, over)
+        return false
+      }
+    }
+    place(panel, slot)
+    needs.set(panel, { size, height: panel.offsetHeight })
+    return !tooBig(shown)
+  }
 
   // Исходное положение.
   place(panels.strategies, mode === 'narrow' ? $('sheet-strategies') : $('col-strategies'))
@@ -164,17 +289,20 @@ function arrange() {
   body.dataset.journal = ''
   const extras = [...document.querySelectorAll('.quick-extra')]
   extras.forEach((r) => r.classList.add('hidden'))
+  $('quick').classList.add('hidden')
+
+  // Даже самое нужное не помещается (низкое окно, плашки) — отступы меньше, чтобы не появлялась полоса прокрутки.
+  body.classList.remove('tight')
+  body.classList.toggle('tight', tooBig(true))
   $('quick').classList.toggle('hidden', mode === 'wide')
 
   // Добор в главную колонку по важности: стратегии (узкое окно), настройки, строки быстрых настроек, журнал.
   if (mode === 'narrow') {
-    place(panels.strategies, $('slot-strategies-main'))
-    if (overflows(main, hadStrategies ? 0 : SLACK)) place(panels.strategies, $('sheet-strategies'))
+    if (!fitsPanel(panels.strategies, $('slot-strategies-main'), hadStrategies)) place(panels.strategies, $('sheet-strategies'))
   }
   if (mode !== 'wide') {
     body.dataset.settings = 'inline'
-    place(panels.settings, $('slot-settings-main'))
-    if (overflows(main, hadSettings ? 0 : SLACK)) {
+    if (!fitsPanel(panels.settings, $('slot-settings-main'), hadSettings)) {
       body.dataset.settings = ''
       place(panels.settings, $('sheet-settings'))
     }
@@ -183,7 +311,7 @@ function arrange() {
     for (const r of extras) {
       r.classList.remove('hidden')
       // Не поместилась — следующие (ниже) могут оказаться короче: тему заменит «Проверять обновления».
-      if (overflows(main, shownRows.has(r) ? 0 : SLACK)) r.classList.add('hidden')
+      if (tooBig(shownRows.has(r))) r.classList.add('hidden')
     }
     // Ни одна строка не поместилась — пустую карточку не показывать (всё есть в настройках).
     if (extras.every((r) => r.classList.contains('hidden'))) $('quick').classList.add('hidden')
@@ -193,7 +321,7 @@ function arrange() {
   $('journal-card').classList.remove('hidden')
   place($('log-wrap'), $('journal-card'))
   body.dataset.journal = 'card'
-  if (overflows(main, hadJournal ? 0 : SLACK)) {
+  if (tooBig(hadJournal)) {
     $('journal-card').classList.add('hidden')
     place($('log-wrap'), $('journal-inner'))
     body.dataset.journal = ''
@@ -203,23 +331,25 @@ function arrange() {
   if (!$('sheet-strategies').contains(panels.strategies)) closeSheet($('strategy-sheet'), true)
   if (!$('sheet-settings').contains(panels.settings)) closeSheet($('settings-sheet'), true)
   syncSheetFlag()
-  if (mode === 'wide' && prev !== 'wide') setDisclosure('advanced', true)
+  // Журнал вышел на главный экран — его вкладки в настройках нет.
+  if (body.dataset.journal === 'card' && tab === 'journal') openTab('general')
   if (body.dataset.journal === 'card' && !hadJournal) refreshLog()
+  // Полоса прокрутки — только когда правда не помещается: переезд карточек её не вызывает.
+  main.classList.toggle('scrolls', excess(main) > 0)
+  fit = { rem: rem(), height: main.clientHeight, content: mainHeight(), missing }
 }
 
-// Раскладку пересчитывает изменение окна (каждый кадр, без задержки: иначе на миг видна старая раскладка
-// в новом размере, и карточки прыгают) и заметная смена содержимого (включение, проверки, Telegram).
-function relayoutIfNeeded(s) {
-  const key = [s.settings.enabled, !!s.picking, s.settings.tg_enabled, s.checks.length > 0, conflicts.length].join('|')
-  if (key !== layoutKey) {
-    layoutKey = key
-    layout()
-  }
-}
-// Через секунду после открытия карточки больше не проигрывают анимацию появления (см. style.css, body.settled).
-setTimeout(() => document.body.classList.add('settled'), 1200)
+// Раскладку пересчитывает изменение окна (в том же кадре, без задержки: иначе на миг видна старая раскладка в новом
+// размере) и заметная смена содержимого (render). Точный расчёт — когда размер перестал меняться.
 let layoutFrame = 0
+let layoutLater = 0
 window.addEventListener('resize', () => {
+  clearTimeout(layoutLater)
+  resizing = true
+  layoutLater = setTimeout(() => {
+    resizing = false
+    layout(null, true)
+  }, 160)
   if (layoutFrame) return
   layoutFrame = requestAnimationFrame(() => {
     layoutFrame = 0
@@ -274,14 +404,32 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') document.querySelectorAll('.backdrop:not(.hidden)').forEach((s) => closeSheet(s))
 })
 
-function setDisclosure(id, open) {
-  const b = document.querySelector(`.disclosure[data-toggle="${id}"]`)
-  b.setAttribute('aria-expanded', String(open))
-  $(id).classList.toggle('open', open)
-  if (id === 'journal' && open) refreshLog()
+// ---------- Вкладки настроек ----------
+
+let tab = 'general'
+function openTab(id) {
+  tab = id
+  for (const b of document.querySelectorAll('.tab')) {
+    const on = b.dataset.tab === id
+    b.classList.toggle('active', on)
+    b.setAttribute('aria-selected', String(on))
+    b.tabIndex = on ? 0 : -1
+  }
+  for (const p of document.querySelectorAll('.tab-page')) p.classList.toggle('active', p.id === `page-${id}`)
+  if (id === 'journal') refreshLog()
 }
-for (const b of document.querySelectorAll('.disclosure')) {
-  b.onclick = () => setDisclosure(b.dataset.toggle, b.getAttribute('aria-expanded') !== 'true')
+for (const b of document.querySelectorAll('.tab')) {
+  // По нажатию, а не по отпусканию: страница готова заранее и открывается в том же кадре.
+  b.onpointerdown = () => openTab(b.dataset.tab)
+  b.onclick = () => openTab(b.dataset.tab)
+  b.onkeydown = (e) => {
+    const step = { ArrowRight: 1, ArrowLeft: -1 }[e.key]
+    if (!step) return
+    const all = [...document.querySelectorAll('.tab')].filter((x) => x.offsetParent)
+    const next = all[(all.indexOf(b) + step + all.length) % all.length]
+    openTab(next.dataset.tab)
+    next.focus()
+  }
 }
 
 // ---------- Отрисовка ----------
@@ -303,13 +451,11 @@ function banner(text, kind, action) {
   return el
 }
 
-let bannersKey = ''
 function renderBanners() {
-  if (!state) return
-  showNotice(state.notice)
-  const key = [state.engine_ok, conflicts.map((c) => c.name).join(','), state.game, state.vpn].join('|')
-  if (key === bannersKey) return
-  bannersKey = key
+  const box = $('banners')
+  const key = bannersKey(state)
+  if (box.dataset.key === key) return
+  box.dataset.key = key
   const items = []
   if (!state.engine_ok) items.push(banner('Не найден движок — переустановите Tube DPI', 'danger'))
   if (state.vpn) items.push(banner(`Интернет идёт через VPN (${state.vpn}) — обход сейчас не нужен, проверки на паузе`, 'soft warning'))
@@ -320,25 +466,22 @@ function renderBanners() {
         label: 'Остановить её',
         run: async () => {
           conflicts = await call('stop_conflicts')
-          bannersKey = ''
-          renderBanners()
+          render()
         }
       })
     )
   }
-  // Плашки, которые уже на экране, остаются (не проигрывают появление заново); карточки под ними переезжают
-  // плавно, а раскладка пересчитывается — главной колонке досталось меньше (или больше) места.
-  const box = $('banners')
+  // Плашки, которые уже на экране, остаются: не проигрывают появление заново.
   const old = new Map([...box.children].map((el) => [el.className + '|' + el.textContent, el]))
-  const next = items.map((el) => {
-    const same = old.get(el.className + '|' + el.textContent)
-    if (!same) return el
-    const b = el.querySelector('button')
-    if (b) same.querySelector('button').onclick = b.onclick
-    return same
-  })
-  if (next.length === box.children.length && next.every((el, i) => box.children[i] === el)) return
-  layout(() => box.replaceChildren(...next))
+  box.replaceChildren(
+    ...items.map((el) => {
+      const same = old.get(el.className + '|' + el.textContent)
+      if (!same) return el
+      const b = el.querySelector('button')
+      if (b) same.querySelector('button').onclick = b.onclick
+      return same
+    })
+  )
 }
 
 // Сообщения («Работает: ALT5», «Ни одна стратегия не помогла») всплывают поверх окна сверху и сами
@@ -401,7 +544,12 @@ function applyTheme(look, animate) {
     getComputedStyle(root).color
     requestAnimationFrame(() => root.classList.remove('theme-switching'))
   }
-  if (animate && document.startViewTransition && !reduceMotion.matches) document.startViewTransition(swap)
+  if (animate && document.startViewTransition && !reduceMotion.matches) {
+    // Тему сменили ещё раз, пока шёл переход, — прежний обрывается, это не ошибка.
+    const t = document.startViewTransition(swap)
+    t.ready.catch(() => {})
+    t.finished.catch(() => {})
+  }
   else swap()
 }
 
@@ -416,8 +564,17 @@ function shortError(e) {
   return 'не работает'
 }
 
-// Плитки стоят на месте, пока обход включён или идёт подбор (до первых результатов — «—»): приход результатов
-// не меняет высоту карточки, а плитки обновляются на месте, не появляясь заново.
+// Состояние проверки: значок, цвет и короткая надпись (полная — в подсказке).
+function checkState(r) {
+  if (!r) return { kind: '', icon: 'wait', text: '—', tip: '' }
+  if (r.error === 'не проверялось') return { kind: '', icon: 'wait', text: '—', tip: 'Не проверялось: YouTube не открылся' }
+  if (!r.ok) return { kind: 'bad', icon: 'bad', text: shortError(r.error), tip: r.error || '' }
+  if (r.warn) return { kind: 'warn', icon: 'warn', text: 'частично', tip: r.warn }
+  return { kind: 'ok', icon: 'ok', text: `${r.ms} мс`, tip: 'Время ответа через обход' }
+}
+
+// Две карточки сервисов стоят на месте, пока обход включён или идёт подбор (до первых результатов — «—»): приход
+// результатов не меняет высоту, строки обновляются на месте.
 function renderChecks(s, on, picking) {
   const byId = Object.fromEntries(s.checks.map((c) => [c.id, c]))
   const box = $('checks')
@@ -426,58 +583,113 @@ function renderChecks(s, on, picking) {
     box.dataset.key = ''
     return
   }
-  if (box.childElementCount !== CHECKS.length) {
+  if (box.childElementCount !== SERVICES.length) {
     box.replaceChildren(
-      ...CHECKS.map((c) => {
+      ...SERVICES.map((v) => {
         const el = document.createElement('div')
-        el.className = 'check'
-        el.dataset.id = c.id
-        const name = document.createElement('div')
-        name.className = 'check-name'
-        name.innerHTML = '<span class="dot"></span>'
-        name.append(c.title)
-        const info = document.createElement('div')
-        info.className = 'check-info'
-        el.append(name, info)
+        el.className = 'service'
+        el.dataset.id = v.id
+        const head = document.createElement('div')
+        head.className = 'service-head'
+        head.append(icon(v.icon), v.title)
+        el.append(
+          head,
+          ...v.checks.map(([id, title]) => {
+            const row = document.createElement('div')
+            row.className = 'check'
+            row.dataset.id = id
+            const name = document.createElement('span')
+            name.className = 'check-name'
+            name.textContent = title
+            const info = document.createElement('span')
+            info.className = 'check-info'
+            row.append(icon('wait'), name, info)
+            return row
+          })
+        )
         return el
       })
     )
     box.dataset.key = ''
   }
-  const key = JSON.stringify(s.checks.map((c) => [c.id, c.ok, c.ms, c.error]))
+  const key = JSON.stringify(s.checks.map((c) => [c.id, c.ok, c.ms, c.error, c.warn]))
   if (box.dataset.key === key) return
   box.dataset.key = key
-  for (const el of box.children) {
-    const r = byId[el.dataset.id]
-    el.className = `check ${r ? (r.ok ? 'ok' : 'fail') : ''}`
-    const info = el.querySelector('.check-info')
-    info.textContent = r ? (r.ok ? `${r.ms} мс` : shortError(r.error)) : '—'
-    info.title = r ? (r.ok ? 'Время ответа через обход' : r.error || '') : ''
+  for (const row of box.querySelectorAll('.check')) {
+    const st = checkState(byId[row.dataset.id])
+    row.className = `check ${st.kind}`
+    row.title = st.tip
+    setIcon(row.querySelector('.ico'), st.icon)
+    row.querySelector('.check-info').textContent = st.text
   }
 }
 
+const capital = (t) => t[0].toUpperCase() + t.slice(1)
+
+// Главное, что не так, — одной фразой и с одной кнопкой. Порядок — по важности.
+function findProblem(s, on, picking) {
+  if (!on || picking || s.vpn || !s.running || !s.checks.length) return null
+  const c = Object.fromEntries(s.checks.map((x) => [x.id, x]))
+  const bad = (id) => c[id] && !c[id].ok && c[id].error !== 'не проверялось'
+  const fix = { label: 'Исправить', run: () => call('fix_now') }
+  const other = { label: 'Подобрать', run: () => call('auto_pick') }
+  if (bad('youtube')) return { title: 'YouTube не открывается', sub: 'Поможет другая стратегия', ...fix }
+  if (bad('discord')) return { title: 'Discord не подключается', sub: 'Поможет другая стратегия', ...fix }
+  if (bad('video')) return { title: 'Видео не грузится', sub: 'Поможет другой обход для видео', ...fix }
+  if (bad('files')) return { title: 'Картинки в Discord не грузятся', sub: 'Поможет другая стратегия', ...fix }
+  if (bad('thumbs')) return { title: 'Превью YouTube не грузятся', sub: 'Поможет другая стратегия', ...fix }
+  if (c.video?.warn) return { title: 'Часть видео может подвисать', sub: 'Поможет другой обход для видео', ...fix }
+  if (c.youtube?.warn) return { title: 'YouTube открывается не сразу', sub: 'Другая стратегия может подойти лучше', ...other }
+  if (c.discord?.warn || c.files?.warn) return { title: 'Discord работает не полностью', sub: capital(c.files?.warn || c.discord.warn), ...other }
+  if (c.voice?.warn) return { title: 'Голос в Discord может не работать', sub: 'На работе это бывает из-за запретов в самой сети', ...other }
+  return null
+}
+
+function renderProblem(p) {
+  $('finding').classList.toggle('hidden', !p)
+  if (!p) return
+  $('finding-title').textContent = p.title
+  $('finding-sub').textContent = p.sub
+  $('finding-btn').textContent = p.label
+  $('finding-btn').onclick = p.run
+}
+
+// Стратегии — по группам: работавшие в этой сети сверху, неподошедшие за сутки внизу.
 function renderStrategies(s, picking) {
   const list = $('strategy-list')
   const current = picking ? picking.current : ''
-  const key = [s.strategies.map((x) => x.id).join('|'), s.settings.strategy, s.settings.good.join('|'), !!picking, current].join('#')
+  const proven = (id) => (s.settings.trust[id]?.ok || 0) >= 10
+  const group = (x) => (failedLately(s, x.id) ? 2 : s.settings.good.includes(x.id) ? 0 : 1)
+  const key = [s.strategies.map((x) => x.id + group(x) + proven(x.id)).join('|'), s.settings.strategy, !!picking, current].join('#')
   if (list.dataset.key === key) return
   list.dataset.key = key
+  const names = ['Работали здесь', 'Остальные', 'Недавно не подошли']
+  const groups = [0, 1, 2].map((g) => s.strategies.filter((x) => group(x) === g))
+  if (!groups[0].length && !groups[2].length) names[1] = ''
   list.replaceChildren(
-    ...s.strategies.map((x) => {
-      const b = document.createElement('button')
-      b.className = (x.id === s.settings.strategy && !picking ? 'active' : '') + (x.id === current ? ' trying' : '')
-      b.disabled = !!picking
-      b.innerHTML = '<span class="radio"></span><span class="name"></span>'
-      b.querySelector('.name').textContent = x.title
-      b.title = x.id
-      if (s.settings.good.includes(x.id)) {
-        const t = document.createElement('span')
-        t.className = 'tag'
-        t.title = 'Уже работала'
-        b.appendChild(t)
+    ...groups.flatMap((items, g) => {
+      if (!items.length) return []
+      const box = document.createElement('div')
+      box.className = 'list'
+      for (const x of items) {
+        const b = document.createElement('button')
+        b.className = (x.id === s.settings.strategy && !picking ? 'active' : '') + (x.id === current ? ' trying' : '')
+        b.disabled = !!picking
+        b.innerHTML = '<span class="radio"></span><span class="name"></span>'
+        b.querySelector('.name').textContent = x.title
+        b.title = x.id
+        if (proven(x.id)) {
+          b.append(icon('proven', 'proven'))
+          b.title = 'Проверена временем: автосмена не трогает её без веской причины'
+        }
+        b.onclick = () => call('select_strategy', { id: x.id })
+        box.append(b)
       }
-      b.onclick = () => call('select_strategy', { id: x.id })
-      return b
+      if (!names[g]) return [box]
+      const head = document.createElement('div')
+      head.className = 'list-head'
+      head.textContent = names[g]
+      return [head, box]
     })
   )
 }
@@ -508,38 +720,66 @@ function renderUpdates(s) {
   }
 }
 
+// Смена того, что меняет высоту карточек, — с плавным переездом (layout), остальное — на месте.
+const bannersKey = (s) => [s.engine_ok, conflicts.map((c) => c.name).join(','), s.game, s.vpn].join('|')
+let layoutKey = ''
 function render() {
   const s = state
+  if (!s) return
+  const problem = findProblem(s, s.settings.enabled, s.picking)
+  const key = [s.settings.enabled, !!s.picking, s.settings.tg_enabled, !!s.settings.strategy, !!problem, bannersKey(s)].join('|')
+  if (key === layoutKey) {
+    paint(s, problem)
+    if (!stillFits()) layout()
+  } else {
+    layoutKey = key
+    layout(() => paint(s, problem))
+  }
+  if (document.body.classList.contains('boot')) {
+    // Первое состояние получено — показать окно сразу готовым, без «Выключено» на миг. Через секунду карточки
+    // больше не проигрывают появление (style.css, body.intro).
+    document.body.classList.replace('boot', 'intro')
+    setTimeout(() => document.body.classList.remove('intro'), 1200)
+  }
+}
+
+let stoppedSince = 0
+function paint(s, problem) {
   const on = s.settings.enabled
   const picking = s.picking
   applyTheme(s.look, true)
 
   renderUpdates(s)
-  $('version').textContent = s.version
 
   // Обход.
-  setSwitch($('toggle'), on)
+  // Подбор сам включит обход — переключатель уже «включён», нажатие остановит подбор и выключит.
+  setSwitch($('toggle'), on || !!picking)
   $('toggle').disabled = !s.engine_ok || !s.elevated
   const name = strategyTitle(s.running ? s.strategy : s.settings.strategy)
   if (picking) {
-    setStatus($('status'), $('status-text'), 'busy', picking.total ? `Подбираю: ${picking.index} из ${picking.total} · ${strategyTitle(picking.current)}` : 'Проверяю сеть…')
+    setStatus($('status'), $('status-text'), 'busy', picking.fixing ? `Восстанавливаю: ${strategyTitle(picking.current)}` : picking.total ? `Подбираю: ${picking.index} из ${picking.total} · ${strategyTitle(picking.current)}` : 'Проверяю сеть…')
   } else if (on && s.running) {
     setStatus($('status'), $('status-text'), 'on', `Включено · ${name}`)
-  } else if (on) {
+  } else if (on && notRunning(s)) {
     setStatus($('status'), $('status-text'), 'bad', 'Не запущено')
+  } else if (on) {
+    setStatus($('status'), $('status-text'), 'busy', 'Запускаю…')
   } else {
     setStatus($('status'), $('status-text'), '', 'Выключено')
   }
   $('progress').classList.toggle('hidden', !picking)
   if (picking && picking.total) $('progress-bar').style.transform = `scaleX(${picking.index / picking.total})`
   $('strategy-name').textContent = strategyTitle(s.settings.strategy)
-  $('pick').textContent = picking ? 'Стоп' : 'Подобрать'
-  $('pick2').textContent = picking ? 'Остановить подбор' : 'Подобрать автоматически'
+  setButton($('pick'), picking ? 'stop' : 'wand', picking ? 'Стоп' : 'Подобрать')
+  setButton($('pick2'), picking ? 'stop' : 'wand', picking ? 'Остановить подбор' : 'Подобрать автоматически')
   $('pick').disabled = $('pick2').disabled = !s.engine_ok || !s.elevated
   $('check').disabled = s.checking || !!picking || !on
-  $('check').textContent = s.checking ? 'Проверка…' : 'Проверить'
+  setButton($('check'), 'refresh', s.checking ? 'Проверка…' : 'Проверить')
+  $('check').classList.toggle('spin', !!s.checking)
+  $('steps').classList.toggle('hidden', on || !!picking || !!s.settings.strategy)
 
   renderChecks(s, on, picking)
+  renderProblem(problem)
   renderStrategies(s, picking)
 
   // Telegram.
@@ -560,33 +800,68 @@ function render() {
     setSwitch(el, f === 'autostart' ? s.autostart : s.settings[f])
   }
   setSwitch($('game-switch'), s.settings.options.game_switch !== false)
+  showNotice(s.notice)
   renderBanners()
-  relayoutIfNeeded(s)
+}
+
+// Запуск и смена стратегии занимают секунду-две — «Не запущено» только если дольше.
+function notRunning(s) {
+  if (!s.settings.enabled || s.running) stoppedSince = 0
+  else stoppedSince ||= Date.now()
+  return !!stoppedSince && !starting && Date.now() - stoppedSince > 4000
 }
 
 function journalVisible() {
   if (document.body.dataset.journal === 'card') return true
-  if (!$('journal').classList.contains('open')) return false
+  if (tab !== 'journal') return false
   return !$('sheet-settings').contains(panels.settings) || !$('settings-sheet').classList.contains('hidden')
 }
 
+// Журнал — последние строки этого запуска; ошибки — сводка за 14 дней, свежие сверху.
+let logView = 'all'
+const logLines = async () => (await invoke(logView === 'all' ? 'get_log' : 'get_problems')).join('\n')
 async function refreshLog() {
   const box = $('log')
+  const view = logView
   const atBottom = box.scrollTop + box.clientHeight >= box.scrollHeight - 8
-  const text = (await invoke('get_log')).join('\n') || 'Пока пусто'
-  if (box.textContent !== text) {
-    box.textContent = text
-    if (atBottom) box.scrollTop = box.scrollHeight
+  const text = (await logLines()) || (view === 'all' ? 'Пока пусто' : 'Ошибок не было')
+  if (view !== logView || box.textContent === text) return
+  box.textContent = text
+  if (view === 'all' && atBottom) box.scrollTop = box.scrollHeight
+}
+setSegmented($('log-view'), logView)
+for (const b of $('log-view').querySelectorAll('button')) {
+  b.onclick = async () => {
+    logView = b.dataset.v
+    setSegmented($('log-view'), logView)
+    await refreshLog()
+    $('log').scrollTop = logView === 'all' ? $('log').scrollHeight : 0
   }
 }
 
+// asked — номер последнего опроса, applied — последнего показанного: ответ, обогнанный более новым, не применяется.
+// То же состояние второй раз не рисуется.
+let asked = 0
+let applied = 0
+let lastJson = ''
 async function refresh() {
+  const n = ++asked
   try {
-    state = await invoke('get_state')
-    render()
+    const next = await invoke('get_state')
+    if (n < applied) return
+    applied = n
+    const json = JSON.stringify(next)
+    const waiting = next.settings.enabled && !next.running
+    if (json !== lastJson || waiting) {
+      lastJson = json
+      state = next
+      if (!waiting) stoppedSince = 0
+      render()
+    }
     if (journalVisible()) await refreshLog()
   } catch (e) {
-    console.error(e)
+    document.body.classList.remove('boot')
+    logError(`обновление окна: ${e}`)
   }
 }
 
@@ -596,24 +871,29 @@ async function loadConflicts() {
   } catch {
     conflicts = []
   }
-  renderBanners()
+  render()
 }
 
 // ---------- Действия ----------
 
-$('toggle').onclick = () => call('set_enabled', { on: !state.settings.enabled })
+$('toggle').onclick = () => {
+  const on = !(state.settings.enabled || state.picking)
+  call('set_enabled', { on }, (s) => {
+    s.settings.enabled = on
+    if (!on) s.picking = null
+  })
+}
 const pickOrStop = () => (state.picking ? call('cancel_pick') : call('auto_pick'))
 $('pick').onclick = pickOrStop
 $('pick2').onclick = pickOrStop
 $('open-strategy').onclick = () => openSheet('strategy-sheet')
 $('open-settings').onclick = () => openSheet('settings-sheet')
-$('check').onclick = () => {
-  state.checking = true
-  render()
-  call('run_checks')
-}
+$('check').onclick = () => call('run_checks', undefined, (s) => { s.checking = true })
 
-$('tg').onclick = () => call('set_flag', { name: 'telegram', value: !state.settings.tg_enabled })
+$('tg').onclick = () => {
+  const value = !state.settings.tg_enabled
+  call('set_flag', { name: 'telegram', value }, (s) => { s.settings.tg_enabled = value })
+}
 $('tg-open').onclick = () => call('tg_open')
 async function copy(text, ok) {
   try {
@@ -624,7 +904,8 @@ async function copy(text, ok) {
   }
 }
 $('tg-copy').onclick = () => copy(state.tg_link, 'Ссылка скопирована')
-$('log-copy').onclick = async () => copy((await invoke('get_log')).join('\n'), 'Журнал скопирован')
+$('log-copy').onclick = async () => copy(await logLines(), logView === 'all' ? 'Журнал скопирован' : 'Ошибки скопированы')
+$('log-folder').onclick = () => call('open_journal')
 $('report').onclick = async () => {
   const b = $('report')
   b.disabled = true
@@ -644,13 +925,18 @@ $('report').onclick = async () => {
   }
 }
 
-const options = () => ({ ...state.settings.options })
-$('ws').onchange = (e) => call('set_options', { options: { ...options(), youtube_ws: e.target.value } })
+const setOptions = (change) => {
+  const options = { ...state.settings.options, ...change }
+  return call('set_options', { options }, (s) => { s.settings.options = options })
+}
+$('ws').onchange = (e) => setOptions({ youtube_ws: e.target.value })
+// Пока список открыт, его значение не трогается (paint) — потом сверить.
+$('ws').onblur = () => { lastJson = '' }
 for (const b of $('game').querySelectorAll('button')) {
-  b.onclick = () => call('set_options', { options: { ...options(), game_filter: b.dataset.v } })
+  b.onclick = () => setOptions({ game_filter: b.dataset.v })
 }
 for (const b of $('ipset').querySelectorAll('button')) {
-  b.onclick = () => call('set_ipset', { mode: b.dataset.v })
+  b.onclick = () => call('set_ipset', { mode: b.dataset.v }, (s) => { s.ipset = b.dataset.v })
 }
 for (const b of document.querySelectorAll('.theme-seg button')) {
   b.onclick = async () => {
@@ -659,17 +945,21 @@ for (const b of document.querySelectorAll('.theme-seg button')) {
     applyTheme(look, true)
   }
 }
-$('game-switch').onclick = () => call('set_options', { options: { ...options(), game_switch: state.settings.options.game_switch === false } })
+$('game-switch').onclick = () => setOptions({ game_switch: state.settings.options.game_switch === false })
 for (const el of document.querySelectorAll('[data-flag]')) {
   el.onclick = () => {
     const f = el.dataset.flag
-    const cur = f === 'autostart' ? state.autostart : state.settings[f]
-    call('set_flag', { name: f, value: !cur })
+    const value = !(f === 'autostart' ? state.autostart : state.settings[f])
+    call('set_flag', { name: f, value }, (s) => {
+      if (f === 'autostart') s.autostart = value
+      else s.settings[f] = value
+    })
   }
 }
 for (const b of document.querySelectorAll('[data-list]')) {
-  b.onclick = () => call('open_list', { name: b.dataset.list }).then(() => toast('После правки выберите стратегию заново'))
+  b.onclick = () => call('open_list', { name: b.dataset.list })
 }
+$('lists-apply').onclick = () => call('apply_lists').then(() => toast('Списки применены'))
 for (const b of document.querySelectorAll('[data-href]')) {
   b.onclick = () => call('open_url', { url: b.dataset.href })
 }
@@ -681,21 +971,31 @@ const updateAction = async () => {
 $('upd-btn').onclick = updateAction
 $('footer-update').onclick = updateAction
 
-// Окно скрыто в трей — опрос реже.
-let timer = null
-function schedule() {
-  clearInterval(timer)
-  timer = setInterval(refresh, document.hidden ? 5000 : 1000)
+// Опрос: пока что-то идёт — чаще, в покое — реже; свёрнутое окно не опрашивает вовсе.
+let timer = 0
+async function poll() {
+  clearTimeout(timer)
+  if (document.hidden) return
+  await refresh()
+  clearTimeout(timer)
+  if (document.hidden) return
+  const s = state
+  const busy = !s || starting || s.picking || s.checking || s.updating || s.update_checking || (s.settings.enabled && !s.running) || (s.settings.tg_enabled && !s.tg_running)
+  timer = setTimeout(poll, busy ? 700 : 1500)
+}
+const wake = () => {
+  document.body.classList.toggle('idle', document.hidden)
+  poll()
 }
 document.addEventListener('visibilitychange', () => {
-  document.body.classList.toggle('idle', document.hidden)
-  schedule()
+  wake()
   if (!document.hidden) loadConflicts()
 })
+window.addEventListener('focus', wake)
 
+openTab(tab)
 layout()
-refresh()
-schedule()
+poll()
 loadConflicts()
 // tasklist и sc query — только пока окно на экране.
 setInterval(() => { if (!document.hidden) loadConflicts() }, 30000)

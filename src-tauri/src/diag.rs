@@ -55,15 +55,15 @@ pub fn run(engine_dir: &Path, out: PathBuf, filter: Option<String>) {
 
     let summary = |res: &[checks::CheckResult]| {
         res.iter()
-            .map(|r| format!("{}={}", r.id, if r.ok { format!("ok/{}ms", r.ms) } else { r.error.clone().unwrap_or_default() }))
+            .map(|r| format!("{}={}", r.id, if r.ok { format!("ok/{}ms{}", r.ms, r.warn.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()) } else { r.error.clone().unwrap_or_default() }))
             .collect::<Vec<_>>()
             .join(" ")
     };
     w(format!("online={}", rt.block_on(checks::online())));
-    w(format!("без обхода: {}", summary(&rt.block_on(checks::run(None)))));
+    w(format!("без обхода: {}", summary(&rt.block_on(checks::run(&checks::VideoHosts::default(), checks::Depth::Full)))));
     w(format!("curl без обхода: {}", CURL_URLS.iter().map(|u| curl(u)).collect::<Vec<_>>().join("  ")));
 
-    let mut host: Option<String> = None;
+    let mut hosts = checks::VideoHosts::default();
     for s in strategies::list(&paths) {
         if filter.as_ref().is_some_and(|f| !s.id.contains(f.as_str())) {
             continue;
@@ -78,10 +78,10 @@ pub fn run(engine_dir: &Path, out: PathBuf, filter: Option<String>) {
             w(format!("{}: winws2 не запустился: {}", s.id, tail.join(" | ")));
             continue;
         }
-        let res = rt.block_on(checks::run(host.as_deref()));
-        if host.is_none() && res.iter().any(|c| c.id == "youtube" && c.ok) {
-            host = rt.block_on(checks::discover_video_host());
-            w(format!("видеоузел: {host:?}"));
+        let res = rt.block_on(checks::run(&hosts, checks::Depth::Full));
+        if hosts.main.is_none() && res.iter().any(|c| c.id == "youtube" && c.ok) {
+            hosts = rt.block_on(checks::discover_video_hosts()).unwrap_or_default();
+            w(format!("видеоузлы: {hosts:?}"));
         }
         let curls: Vec<String> = CURL_URLS.iter().map(|u| curl(u)).collect();
         w(format!("{:<34} app: {}", s.id, summary(&res)));

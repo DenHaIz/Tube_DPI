@@ -1,0 +1,3 @@
+# aws-lc-rs (TLS как у Chrome, см. src/checks.rs) собирается с готовыми объектными файлами: NASM не нужен.
+[env]
+AWS_LC_SYS_PREBUILT_NASM = "1"

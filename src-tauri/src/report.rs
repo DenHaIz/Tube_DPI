@@ -27,7 +27,7 @@ fn yes(b: bool) -> &'static str {
     }
 }
 
-fn windows() -> String {
+pub fn windows() -> String {
     let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
     let get = |v: &str| system::reg_string(system::HKEY_LOCAL_MACHINE_ROOT, key, v).unwrap_or_default();
     let build = get("CurrentBuildNumber");
@@ -39,7 +39,7 @@ fn windows() -> String {
     format!("{name} {} (сборка {build})", get("DisplayVersion"))
 }
 
-fn webview2() -> String {
+pub fn webview2() -> String {
     system::reg_string(system::HKEY_LOCAL_MACHINE_ROOT, WEBVIEW2_CLIENT, "pv")
         .or_else(|| system::reg_string(HKCU, WEBVIEW2_CLIENT_USER, "pv"))
         .filter(|v| !v.is_empty() && v != "0.0.0.0")
@@ -77,11 +77,10 @@ pub fn build(st: &App, version: &str) -> String {
     let _ = writeln!(r);
     let _ = writeln!(r, "Версия: {version} ({}), работает {mode}", if INSTALLED.load(Ordering::Relaxed) { "установлена" } else { "портативная" });
     let _ = writeln!(r, "Windows: {}", windows());
-    let user = std::env::var("USERNAME").unwrap_or_default();
     let domain = std::env::var("USERDOMAIN").unwrap_or_default();
     let computer = std::env::var("COMPUTERNAME").unwrap_or_default();
     let in_domain = !domain.is_empty() && !domain.eq_ignore_ascii_case(&computer);
-    let _ = writeln!(r, "Пользователь: {domain}\\{user},компьютер {computer}, в домене: {}, окно с правами администратора: {}", yes(in_domain), yes(system::is_elevated()));
+    let _ = writeln!(r, "ПК в домене: {}, окно с правами администратора: {}", yes(in_domain), yes(system::is_elevated()));
     let _ = writeln!(r, "WebView2: {}", webview2());
     let env = WEBVIEW_ENV.get().cloned().unwrap_or_default();
     if env.is_empty() {
@@ -106,7 +105,7 @@ pub fn build(st: &App, version: &str) -> String {
     } else {
         let _ = writeln!(r, "Проверки:");
         for c in checks {
-            let res = if c.ok { format!("{} мс", c.ms) } else { c.error.clone().unwrap_or_else(|| "не работает".into()) };
+            let res = if c.ok { format!("{} мс{}", c.ms, c.warn.as_ref().map(|w| format!(" ({w})")).unwrap_or_default()) } else { c.error.clone().unwrap_or_else(|| "не работает".into()) };
             let _ = writeln!(r, "  {} — {}", c.title, res);
         }
     }
@@ -148,23 +147,57 @@ pub fn build(st: &App, version: &str) -> String {
     }
     let _ = writeln!(r, "{}", serde_json::to_string_pretty(&value).unwrap_or_default());
     let _ = writeln!(r);
-    let _ = writeln!(r, "Журнал:");
-    for line in st.log.lock().unwrap().iter() {
-        let _ = writeln!(r, "{line}");
+    let problems = crate::problem_lines();
+    let _ = writeln!(r, "Проблемы за 14 дней:{}", if problems.is_empty() { " нет" } else { "" });
+    for line in problems.iter().take(40) {
+        let _ = writeln!(r, "  {line}");
     }
-    // Журнал службы (пишется рядом с движком; читать его может любой пользователь).
-    if let Ok(text) = std::fs::read_to_string(st.paths.root.join("service.log")) {
-        let lines: Vec<&str> = text.lines().collect();
+    // Журнал с диска, а не из памяти: видно и прошлые запуски.
+    if let Some(dir) = crate::journal::dir() {
         let _ = writeln!(r);
-        let _ = writeln!(r, "Журнал службы (последние строки):");
-        for line in &lines[lines.len().saturating_sub(150)..] {
+        let _ = writeln!(r, "Журнал программы ({}):", dir.display());
+        for line in crate::journal::tail(&dir, "tube", 1500) {
             let _ = writeln!(r, "{line}");
         }
+    }
+    let _ = writeln!(r);
+    let _ = writeln!(r, "Журнал службы (последние строки):");
+    for line in crate::journal::tail(&service::journal_dir(&st.paths.root), "service", 200) {
+        let _ = writeln!(r, "{line}");
     }
     if settings.tg_secret.len() >= 8 {
         r = r.replace(&settings.tg_secret, "***");
     }
+    hide_personal(r, &settings, &[("USERPROFILE", "%USERPROFILE%"), ("COMPUTERNAME", "ПК")].map(|(k, v)| (std::env::var(k).unwrap_or_default(), v)))
+}
+
+/// Отчёт выкладывают в открытые обсуждения: имя пользователя и ПК — убрать; отпечаток сети — из адреса роутера, по нему
+/// можно найти место, вместо него — номер.
+fn hide_personal(mut r: String, settings: &crate::settings::Settings, names: &[(String, &str)]) -> String {
+    for (i, id) in settings.network.iter().chain(settings.networks.keys()).enumerate() {
+        if id.len() >= 6 {
+            r = r.replace(id.as_str(), &format!("сеть {}", i + 1));
+        }
+    }
+    for (name, instead) in names {
+        if name.len() >= 3 {
+            // В JSON настроек обратная черта удвоена.
+            r = r.replace(&name.replace('\\', "\\\\"), instead).replace(name.as_str(), instead);
+        }
+    }
     r
+}
+
+#[cfg(test)]
+mod privacy_tests {
+    #[test]
+    fn report_hides_personal() {
+        let mut s = crate::settings::Settings { network: Some("91eba35de979".into()), ..Default::default() };
+        s.networks.insert("aabbccddeeff".into(), Default::default());
+        let text = r#"сеть 91eba35de979, "aabbccddeeff": {}, C:\Users\Ivan\AppData, "C:\\Users\\Ivan\\x", IVAN-PC"#;
+        let out = super::hide_personal(text.into(), &s, &[(r"C:\Users\Ivan".into(), "%USERPROFILE%"), ("IVAN-PC".into(), "ПК")]);
+        assert_eq!(out, r#"сеть сеть 1, "сеть 2": {}, %USERPROFILE%\AppData, "%USERPROFILE%\\x", ПК"#);
+    }
 }
 
 /// Папка «Рабочий стол» (может быть перенесена, например в OneDrive или на сетевой диск).
@@ -203,4 +236,21 @@ pub fn save(text: &str, fallback_dir: &std::path::Path) -> Result<PathBuf, Strin
         }
     }
     Err(last_err)
+}
+
+#[cfg(test)]
+mod tests {
+    /// Отчёт собирается, секрет прокси в нём скрыт, проблемы и настройки есть.
+    #[test]
+    fn report_hides_secret() {
+        let dir = std::env::temp_dir().join(format!("tubedpi-report-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("lists")).unwrap();
+        let st = crate::App::new(&dir, dir.join("settings.json"));
+        let secret = "0123456789abcdef0123456789abcdef";
+        st.settings.lock().unwrap().tg_secret = secret.into();
+        st.log(format!("ссылка с секретом {secret}"));
+        let text = super::build(&st, "1.3.0");
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!text.contains(secret) && text.contains("Проблемы за 14 дней") && text.contains("ws_rechecked"));
+    }
 }

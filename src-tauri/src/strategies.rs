@@ -15,28 +15,27 @@ pub enum GameFilter {
     Udp,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum YoutubeWs {
     Disabled,
     WsFake,
     WsDisorder,
+    /// По умолчанию: с ним отвечают оба видеоузла в обеих проверенных сетях, с «обычным» запасной молчит.
+    #[default]
     WsDisorder2,
 }
 
+/// Нет поля в settings.json или в запросе к службе — значение по умолчанию, а не отказ от всего файла.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Options {
     pub game_filter: GameFilter,
     pub game_tcp: String,
     pub game_udp: String,
     pub youtube_ws: YoutubeWs,
     /// Смена стратегии вручную во время игры с античитом без перезапуска winws2 (см. build_switchable).
-    #[serde(default = "yes")]
     pub game_switch: bool,
-}
-
-fn yes() -> bool {
-    true
 }
 
 impl Default for Options {
@@ -45,7 +44,7 @@ impl Default for Options {
             game_filter: GameFilter::Disabled,
             game_tcp: "1024-65535".into(),
             game_udp: "1024-65535".into(),
-            youtube_ws: YoutubeWs::WsDisorder,
+            youtube_ws: YoutubeWs::default(),
             game_switch: true,
         }
     }
@@ -116,6 +115,9 @@ fn sort_key(id: &str) -> (u32, u32, String) {
     (2, 0, t)
 }
 
+/// YouTube WS (как в service.bat): окно TCP в один байт, пока идёт рукопожатие с видеоузлом, — фильтр не видит
+/// ответ сервера; дальше wssize_fixer (zapret2 1.0.9) возвращает окно, и скорость не падает. Первое соединение
+/// к новому адресу wssize_first_retry нарочно обрывает: имя узла запомнено, повтор идёт уже с малым окном.
 fn youtube_ws(opts: &Options, lua: &str) -> (String, String) {
     let (actions, extra) = match opts.youtube_ws {
         YoutubeWs::Disabled => return (String::new(), String::new()),
@@ -126,16 +128,14 @@ fn youtube_ws(opts: &Options, lua: &str) -> (String, String) {
         YoutubeWs::WsDisorder => ("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero", ""),
         YoutubeWs::WsDisorder2 => ("--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero", ""),
     };
-    let mut options = format!(
-        "--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{lua}wssize-compensate.lua\" --lua-init=@\"{lua}wssize-retry.lua\""
-    );
+    let mut options = format!("--wf-tcp-empty=1 --ipcache-hostname=1 --lua-init=@\"{lua}wssize-retry.lua\"");
     if !extra.is_empty() {
         options.push(' ');
         options.push_str(extra);
     }
     let profile = format!(
-        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all --in-range=-s1 \
-         --lua-desync=wssize_first_retry --lua-desync=wssize_compensate --in-range=x --lua-desync=wssize:wsize=1:scale=1 \
+        "--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all \
+         --lua-desync=wssize_first_retry --lua-desync=wssize_fixer:wsize=1:scale=1 \
          --payload=tls_client_hello {actions} --new"
     );
     (options, profile)
@@ -451,11 +451,29 @@ pub fn ensure_user_lists(paths: &Paths) {
     ];
     for (name, content) in files {
         let p = paths.lists.join(name);
-        // Нет файла или он пустой (winws2 с пустым списком не запускается) — исходное содержимое.
-        let empty = std::fs::read_to_string(&p).map(|t| t.trim().is_empty()).unwrap_or(true);
-        if empty {
-            let _ = std::fs::write(p, content);
+        // Нет файла или он пустой (winws2 с пустым списком не запускается) — исходное содержимое. Не прочитался по другой
+        // причине — не трогать: это список пользователя.
+        match std::fs::read(&p) {
+            Ok(raw) => match list_text(&raw) {
+                Some(text) if text.trim().is_empty() => drop(std::fs::write(p, content)),
+                Some(text) if text.as_bytes() != raw => drop(std::fs::write(p, text)),
+                _ => {}
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => drop(std::fs::write(p, content)),
+            Err(_) => {}
         }
+    }
+}
+
+/// Список, сохранённый Блокнотом как «Юникод» (UTF-16) или «UTF-8 с BOM», — в обычный UTF-8: иначе winws2 не узнаёт в нём
+/// сайты. Другая кодировка (ANSI с русским комментарием) — None: сайты в ней читаются как есть.
+fn list_text(raw: &[u8]) -> Option<String> {
+    let utf16 = |b: &[u8], f: fn([u8; 2]) -> u16| String::from_utf16_lossy(&b.chunks_exact(2).map(|c| f([c[0], c[1]])).collect::<Vec<_>>());
+    match raw {
+        [0xFF, 0xFE, rest @ ..] => Some(utf16(rest, u16::from_le_bytes)),
+        [0xFE, 0xFF, rest @ ..] => Some(utf16(rest, u16::from_be_bytes)),
+        [0xEF, 0xBB, 0xBF, rest @ ..] => String::from_utf8(rest.to_vec()).ok(),
+        _ => String::from_utf8(raw.to_vec()).ok(),
     }
 }
 
@@ -592,5 +610,68 @@ mod tests {
             assert!(cmdline_len(&args) <= CMDLINE_BUDGET, "{}", s.id);
             println!("{}: в сборке {}, длина {} (одна — {})", s.id, ids.len(), len(&args), len(&single));
         }
+    }
+
+    /// Движок принимает параметры каждой стратегии со всеми режимами видео, и одной, и сборкой (--dry-run —
+    /// без драйвера и прав): cargo test --lib engine_accepts -- --ignored
+    #[test]
+    #[ignore]
+    fn engine_accepts_all() {
+        // Копия: списки пользователя и tubedpi.lua, созданные в самой папке движка, попали бы в установщик, и
+        // обновление затёрло бы списки у пользователей.
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for e in std::fs::read_dir(from).unwrap().flatten() {
+                let dst = to.join(e.file_name());
+                if e.path().is_dir() { copy(&e.path(), &dst) } else { std::fs::copy(e.path(), dst).map(|_| ()).unwrap() }
+            }
+        }
+        let root = std::env::temp_dir().join(format!("tubedpi-engine-{}", std::process::id()));
+        copy(&Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine"), &root);
+        let paths = Paths::new(&root);
+        ensure_user_lists(&paths);
+        ensure_select_lua(&paths).unwrap();
+        write_selection(&paths, 1).unwrap();
+        let mut bad = Vec::new();
+        let mut n = 0;
+        for ws in [YoutubeWs::Disabled, YoutubeWs::WsDisorder, YoutubeWs::WsDisorder2, YoutubeWs::WsFake] {
+            let opts = Options { youtube_ws: ws, ..Options::default() };
+            for s in list(&paths) {
+                let single = build_args(&paths, &s.id, &opts).unwrap();
+                let bundle = build_switchable(&paths, &s.id, &opts, &[]).ok().map(|b| b.0);
+                for args in std::iter::once(single).chain(bundle) {
+                    let run = || {
+                        let mut c = std::process::Command::new(paths.bin.join("winws2.exe"));
+                        c.env("__COMPAT_LAYER", "RunAsInvoker").arg("--dry-run").args(&args).current_dir(&paths.bin).output().unwrap()
+                    };
+                    let mut out = run();
+                    // Windows изредка не поднимает процесс cygwin при запусках подряд — это не про параметры.
+                    if out.status.code() == Some(0xC000_0142u32 as i32) {
+                        println!("{}: 0xc0000142, ещё раз", s.id);
+                        out = run();
+                    }
+                    n += 1;
+                    if !out.status.success() {
+                        let text = String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
+                        bad.push(format!("{} {ws:?}: {} {}", s.id, out.status, text.lines().last().unwrap_or_default()));
+                    }
+                }
+            }
+        }
+        let _ = std::fs::remove_dir_all(&root);
+        println!("проверено запусков: {n}");
+        assert!(bad.is_empty(), "{}", bad.join("\n"));
+    }
+
+    /// Список пользователя в любой кодировке не заменяется исходным.
+    #[test]
+    fn user_list_survives_encodings() {
+        let utf16: Vec<u8> = [0xFF, 0xFE].into_iter().chain("a.com\n# сайт\n".encode_utf16().flat_map(u16::to_le_bytes)).collect();
+        assert_eq!(list_text(&utf16).unwrap(), "a.com\n# сайт\n");
+        assert_eq!(list_text(b"\xEF\xBB\xBFa.com").unwrap(), "a.com");
+        assert_eq!(list_text(b"a.com").unwrap(), "a.com");
+        // «# сайт» в ANSI: не UTF-8 — оставить как есть.
+        assert_eq!(list_text(b"a.com\n# \xF1\xE0\xE9\xF2"), None);
+        assert!(list_text(b" \n").unwrap().trim().is_empty());
     }
 }

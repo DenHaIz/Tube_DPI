@@ -31,6 +31,7 @@ pub enum Kind {
 /// Итог проверки для трея: всё открывается, частично или YouTube не открывается.
 pub fn judge(res: &[CheckResult]) -> (Kind, String) {
     let fail = |id: &str| res.iter().any(|c| c.id == id && !c.ok);
+    let warn = |id: &str| res.iter().any(|c| c.id == id && c.warn.is_some());
     if fail("youtube") {
         (Kind::Bad, "YouTube не открывается".into())
     } else if fail("video") {
@@ -39,7 +40,12 @@ pub fn judge(res: &[CheckResult]) -> (Kind, String) {
         (Kind::Warn, "Превью YouTube не грузятся".into())
     } else if fail("discord") {
         (Kind::Warn, "Discord не подключается".into())
+    } else if fail("files") {
+        (Kind::Warn, "Картинки Discord не грузятся".into())
+    } else if warn("video") || warn("youtube") {
+        (Kind::Warn, "Часть видео YouTube может подвисать".into())
     } else {
+        // Замечания о Discord (часть адресов, голос) видны в окне: значок из-за них не тревожит.
         (Kind::Ok, "Обход работает".into())
     }
 }
@@ -49,6 +55,7 @@ pub struct View {
     look: &'static str,
     kind: Kind,
     status: String,
+    #[serde(skip)]
     tooltip: String,
     elevated: bool,
     enabled: bool,
@@ -103,7 +110,7 @@ fn view(app: &AppHandle, st: &App) -> View {
         let e = st.engine.lock().unwrap();
         (e.strategy.clone(), e.generation)
     };
-    let picking = st.picking.lock().unwrap().clone();
+    let picking = st.visible_picking();
     let verdict = st.verdict.lock().unwrap().clone().filter(|v| v.0 == generation);
     let checking = st.checking.load(Ordering::Relaxed);
     let elevated = ELEVATED.load(Ordering::Relaxed);
@@ -112,7 +119,7 @@ fn view(app: &AppHandle, st: &App) -> View {
         (Kind::Bad, "Нужны права администратора".to_string())
     } else if let Some(p) = &picking {
         if p.total > 0 {
-            (Kind::Busy, format!("Подбираю стратегию: {} из {}", p.index, p.total))
+            (Kind::Busy, if p.fixing { "Восстанавливаю обход…".to_string() } else { format!("Подбираю стратегию: {} из {}", p.index, p.total) })
         } else {
             (Kind::Busy, "Подбираю стратегию…".to_string())
         }

@@ -80,9 +80,10 @@ const WS_PATH_TEST: &str = "/apiws_test";
 
 // --- таймауты и лимиты ---
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
-const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const WS_CONNECT_TIMEOUT: Duration = Duration::from_secs(6);
 const DIRECT_WS_TIMEOUT: Duration = Duration::from_secs(10);
-const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+// Живой узел отвечает за десятки миллисекунд; заблокированный молчит — долго его ждать значит держать Telegram.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(4);
 const SEND_INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const BAD_DRAIN_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1297,14 +1298,16 @@ mod tests {
     #[tokio::test]
     #[ignore]
     async fn live_ws_connect() {
+        crate::checks::install_tls();
         let ws = ws_connect("149.154.167.220", "kws2.web.telegram.org", WS_PATH).await;
         assert!(ws.is_ok(), "{:?}", ws.err());
     }
 
-    // Живой сквозной тест: req_pq_multi через прокси (DC2 — WS, DC1 — TCP)
+    // Живой сквозной тест: req_pq_multi через прокси (по умолчанию DC2 — WS, DC1 — TCP; другие — TUBE_TEST_DC="2,4")
     #[tokio::test]
     #[ignore]
     async fn live_req_pq() {
+        crate::checks::install_tls();
         let port = 21443;
         let (tx, rx) = watch::channel(false);
         let lines = Arc::new(Mutex::new(Vec::<String>::new()));
@@ -1313,7 +1316,9 @@ mod tests {
         let h = tokio::spawn(run(TgConfig { port, secret_hex: SECRET_HEX.into() }, rx, log));
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        for dc in [2i16, 1] {
+        let dcs = std::env::var("TUBE_TEST_DC").unwrap_or_else(|_| "2,1".into());
+        for dc in dcs.split(',').map(|d| d.trim().parse::<i16>().unwrap()) {
+            println!("DC{dc}");
             let mut rnd = [0u8; 64];
             rand::thread_rng().fill_bytes(&mut rnd);
             let (mut cl, init) = FakeClient::new(rnd, TAG_INTERMEDIATE, dc, &secret());

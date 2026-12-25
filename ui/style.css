@@ -6,6 +6,10 @@
    и меню трея — tray.css), чтобы одинаковые элементы везде были одинаковыми. */
 
 html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
+/* Шрифт — целое число пикселей: от него считаются размеры значков и кружков, дробные дают рваные края. */
+@supports (width: round(1.5px, 1px)) {
+  html { font-size: round(clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px), 1px); }
+}
 
 :root {
   --font: 'Segoe UI Variable Text', 'Segoe UI', system-ui, sans-serif;
@@ -22,12 +26,11 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   /* Шрифты. sm — не мельче 14 px при корневом 15 px (в трее, где корень 14 px, sm не используется). */
   --fs-sm: 0.94rem;
   --fs-md: 1rem;
-  --fs-lg: 1.07rem;
+  --fs-lg: 1.07rem;     /* заголовок меню трея (tray.css) */
   --fs-xl: 1.25rem;
-  --fs-glyph: 1.45rem; /* стрелка › у кнопок и разделов */
 
   /* Скругления. */
-  --radius-xs: 0.35rem; /* строки меню трея, как в меню Windows */
+  --radius-xs: 0.35rem; /* строки меню трея, как в меню Windows (tray.css) */
   --radius: 0.8rem;     /* кнопки, поля, плитки, плашки, журнал */
   --radius-lg: 1.3rem;  /* карточки и листы */
   --radius-pill: 99px;
@@ -37,6 +40,11 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   --control: 2.6rem;     /* кнопки, поля, сегменты, строки списка, плитки проверок */
   --control-lg: 2.75rem; /* значок карточки, строка с заголовком карточки */
   --row: 3.2rem;         /* строка настроек и заголовок раздела */
+
+  /* Значки (.ico) и кружки: ниже округляются до чётных пикселей. */
+  --ico: 1.25rem;     /* в кнопках, строках, проверках */
+  --ico-lg: 1.6rem;   /* шестерёнка, крестик, карточки */
+  --dot: 0.55rem;
 
   /* Кривые как в iOS/macOS: пружина без отскока и плавный выход. */
   --spring: cubic-bezier(0.32, 0.72, 0, 1);
@@ -61,7 +69,6 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   --accent-text: #5a45ad;
   --on-accent: #ffffff;
   --success: #4fb07f;
-  --success-soft: rgba(79, 176, 127, 0.15);
   --success-text: #24774c;
   --warning-soft: rgba(232, 168, 92, 0.2);
   --warning-text: #8a5515;
@@ -92,7 +99,6 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   --accent-soft: rgba(168, 149, 240, 0.16);
   --accent-text: #d0c5ff;
   --on-accent: #16141d;
-  --success-soft: rgba(98, 195, 145, 0.14);
   --success-text: #9be3bd;
   --warning-soft: rgba(232, 168, 92, 0.15);
   --warning-text: #f2c993;
@@ -125,7 +131,6 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   --accent-soft: rgba(168, 149, 240, 0.16);
   --accent-text: #d0c5ff;
   --on-accent: #000000;
-  --success-soft: rgba(98, 195, 145, 0.13);
   --success-text: #9be3bd;
   --warning-soft: rgba(196, 160, 112, 0.13);
   --warning-text: #e2c59b;
@@ -139,6 +144,16 @@ html { font-size: clamp(15px, calc(0.3vw + 0.55vh + 8.6px), 19px); }
   --sky-text: #b3d6f7;
   --success: #62c391;
   --danger: #ec8b97;
+}
+
+/* Чётное число пикселей: значок и кружок стоят ровно по центру строки, линии не размываются. */
+@supports (width: round(1.5px, 1px)) {
+  :root {
+    --ico: round(1.25rem, 2px);
+    --ico-lg: round(1.6rem, 2px);
+    --dot: round(0.55rem, 2px);
+    --control-lg: round(2.75rem, 2px);
+  }
 }
 
 * { box-sizing: border-box; }
@@ -180,39 +195,54 @@ button { cursor: pointer; }
 
 /* Поля окна равны промежутку между карточками. */
 .page { height: 100%; display: flex; flex-direction: column; gap: var(--gap); padding: var(--gap); }
-.titlebar { display: flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
+.titlebar { min-height: var(--control); display: flex; align-items: center; gap: var(--space-2); flex: 0 0 auto; }
 .brand { font-size: var(--fs-xl); font-weight: 700; letter-spacing: -0.01em; }
-.brand-mark { display: block; width: 2.3rem; height: 2.3rem; }
+.brand-mark { display: block; width: 2.25rem; height: 2.25rem; }
 
 .grid { flex: 1; min-height: 0; display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); }
 .col { min-height: 0; overflow-y: auto; display: flex; flex-direction: column; gap: var(--gap); padding: 2px; margin: -2px; }
 .col:empty { display: none; }
-/* Появление карточек — только при открытии окна (body.settled ставится через секунду): при растягивании окна
-   раскладка переставляет карточки, и анимация начиналась бы заново каждый кадр — карточки моргали. Новые
-   карточки после этого появляются плавно из app.js (layout). */
+#col-main { position: relative; overflow: hidden; }
+/* Полоса прокрутки (10px) — в поле окна справа: карточки не сужаются, когда она появляется. */
+#col-main.scrolls { overflow-y: auto; margin-right: -12px; }
+body.tight #col-main { --gap: 0.55rem; --pad: 0.8rem; }
+/* До первого состояния из Rust окно пустое (фон темы), потом карточки один раз плавно появляются (body.intro);
+   дальше их двигает и показывает app.js (slide). */
+body.boot .page { visibility: hidden; }
 .col > *, #banners > * { flex: 0 0 auto; }
-body:not(.settled) .col > *, #banners > * { animation: rise var(--slow) backwards; }
-.col > *:nth-child(2) { animation-delay: 0.04s; }
-.col > *:nth-child(3) { animation-delay: 0.08s; }
-.col > *:nth-child(4) { animation-delay: 0.12s; }
-@keyframes rise { from { opacity: 0; transform: translateY(10px) scale(0.985); } }
+body.intro .col > *, #banners > * { animation: rise 0.32s var(--ease) backwards; }
+body.intro .col > *:nth-child(2) { animation-delay: 0.04s; }
+body.intro .col > *:nth-child(3) { animation-delay: 0.08s; }
+body.intro .col > *:nth-child(4) { animation-delay: 0.12s; }
+@keyframes rise { from { opacity: 0; transform: translateY(8px); } }
+
+/* Значок из набора (index.html, .sprite): линии одной толщины со скруглёнными концами. */
+.sprite { display: none; }
 svg { shape-rendering: geometricPrecision; }
+.ico {
+  width: var(--ico); height: var(--ico); flex: 0 0 auto; display: block; overflow: visible;
+  fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; stroke-linejoin: round;
+}
+
+/* Отклик на нажатие — один для всего интерфейса: сжатие сразу под пальцем и мягкий возврат. scale, а не
+   transform: transform занят переездом карточек. Чем больше кнопка, тем меньше доля. */
+:is(.btn, .segmented button, .list button, .footer-update, .tab):active:not(:disabled) { scale: 0.97; transition-duration: 0.06s; }
+.icon-btn:active { scale: 0.93; transition-duration: 0.06s; }
+:is(.bypass-actions #open-strategy, .row-btn):active { scale: 0.99; transition-duration: 0.06s; }
 
 body[data-layout='narrow'] .grid, body[data-layout='narrow'] #banners { width: 100%; max-width: 40rem; margin: 0 auto; }
 body[data-layout='medium'] .grid { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
 body[data-layout='wide'] .grid { grid-template-columns: minmax(0, 1.05fr) minmax(0, 0.95fr) minmax(0, 1.05fr); }
 body[data-layout='wide'] #open-settings, body[data-layout='wide'] #quick { display: none; }
 body:not([data-layout='narrow']) #open-strategy { display: none; }
-body:not([data-layout='wide']) .only-wide { display: none; }
 /* Настройки на главном экране — тогда шестерёнка не нужна. */
 body[data-settings='inline'] #open-settings, body[data-settings='inline'] #quick { display: none; }
-body[data-settings='inline'] .only-wide { display: flex; }
 /* Панель в колонке тянется до низа, журнал занимает остаток колонки. Колонки стратегий и настроек не листаются
    целиком (полоса прокрутки резала карточку): карточка во всю высоту, листается её содержимое. */
 body:not([data-layout='narrow']) .col > .panel:last-child { flex: 1 0 auto; }
 #col-strategies, #col-settings { overflow: hidden; }
 #col-strategies > .panel, #col-settings > .panel { flex: 1 1 auto; min-height: 0; }
-#col-strategies > .panel .list {
+#col-strategies > .panel .strategies {
   flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable;
   margin: 0 calc(-1 * var(--space-2)); padding: 0 var(--space-2);
 }
@@ -223,13 +253,10 @@ body:not([data-layout='narrow']) .col > .panel:last-child { flex: 1 0 auto; }
   width: var(--control); height: var(--control); border-radius: var(--radius); border: none; flex: 0 0 auto;
   background: transparent; color: var(--text);
   display: grid; place-items: center; font-weight: 700;
-  transition: background-color var(--fast), color var(--fast), transform var(--fast);
+  transition: background-color var(--fast), color var(--fast), scale 0.18s var(--ease);
 }
-.icon-btn svg { width: 1.6rem; height: 1.6rem; }
+.icon-btn .ico { width: var(--ico-lg); height: var(--ico-lg); }
 .icon-btn:hover { background: var(--surface-2); color: var(--text); }
-.icon-btn:active { transform: scale(0.94); }
-.icon-btn.boxed { background: var(--surface-2); border: 1px solid var(--border); }
-.icon-btn.boxed:hover { background: var(--surface-hover); }
 
 /* ---------- Карточки ---------- */
 
@@ -259,26 +286,34 @@ body:not([data-layout='narrow']) .col > .panel:last-child { flex: 1 0 auto; }
 }
 .progress-bar { height: 100%; width: 100%; border-radius: var(--radius-pill); background: var(--accent); transform-origin: left; transform: scaleX(0); transition: transform var(--slow); }
 
-/* Проверки: плитки в одну строку — название и время ответа (или причина сбоя). */
+/* Проверки: по карточке на сервис, в каждой три строки — что проверялось и как отвечает. */
 .checks { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--space-2); }
 .checks:empty { display: none; }
-.check {
-  animation: pop var(--medium) backwards;
-  display: flex; align-items: center; gap: var(--space-2); min-width: 0;
-  height: var(--control); padding: 0 var(--space-3); border-radius: var(--radius);
-  background: var(--surface-2); transition: background-color var(--medium), color var(--medium);
-}
-@keyframes pop { from { opacity: 0; transform: scale(0.96); } }
-.check .dot { color: var(--border-strong); }
-.check-name { font-weight: 700; white-space: nowrap; }
-.check-info { margin-left: auto; padding-left: var(--space-2); font-size: var(--fs-sm); font-weight: 700; color: var(--text); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
-.check.ok { background: var(--success-soft); }
+.service { background: var(--surface-2); border-radius: var(--radius); padding: var(--space-2) 0.65rem; min-width: 0; animation: pop var(--medium) backwards; }
+@keyframes pop { from { opacity: 0; transform: translateY(4px); } }
+.service-head { display: flex; align-items: center; gap: 0.4rem; font-weight: 700; min-height: 1.9rem; }
+.service-head .ico { color: var(--text-muted); }
+.check { display: flex; align-items: center; gap: 0.4rem; min-width: 0; min-height: 1.9rem; color: var(--text-muted); transition: color var(--medium); }
+.check-name { font-weight: 600; white-space: nowrap; color: var(--text); }
+.check-info { margin-left: auto; font-size: var(--fs-sm); font-weight: 700; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; min-width: 0; }
 .check.ok .check-info { color: var(--success-text); }
-.check.ok .check-name { color: var(--success-text); }
-.check.ok .dot { color: var(--success); }
-.check.fail { background: var(--danger-soft); }
-.check.fail .check-name, .check.fail .check-info { color: var(--danger-text); }
-.check.fail .dot { color: var(--danger); }
+.check.ok .ico { color: var(--success); }
+.check.warn { color: var(--warning-text); }
+.check.bad .check-info { color: var(--danger-text); }
+.check.bad .ico { color: var(--danger); }
+
+/* Что не так и что с этим сделать. */
+.finding { display: flex; align-items: center; gap: var(--space-3); padding: var(--space-2) var(--space-2) var(--space-2) var(--space-3); border-radius: var(--radius); background: var(--warning-soft); }
+.finding > .ico { color: var(--warning-text); }
+.finding-text { flex: 1; min-width: 0; }
+.finding-title { font-weight: 700; color: var(--warning-text); line-height: 1.3; }
+.finding-sub { font-size: var(--fs-sm); line-height: 1.35; min-height: 2.7em; display: flex; align-items: center; }
+.finding .btn { background: var(--surface); }
+
+/* Первый запуск. */
+.steps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: var(--space-2); font-weight: 600; }
+.steps li { display: flex; align-items: center; gap: var(--space-3); }
+.step-num { width: var(--ico-lg); height: var(--ico-lg); flex: 0 0 auto; border-radius: 50%; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent-text); font-weight: 700; line-height: 1; }
 
 /* ---------- Кнопки ---------- */
 
@@ -288,13 +323,16 @@ body:not([data-layout='narrow']) .col > .panel:last-child { flex: 1 0 auto; }
   height: var(--control); padding: 0 var(--space-4); border-radius: var(--radius); min-width: 0;
   border: 1px solid var(--border); background: var(--surface-2);
   font-weight: 600; white-space: nowrap;
-  transition: background-color var(--fast), transform var(--medium), opacity var(--fast), color var(--fast);
+  transition: background-color var(--fast), scale 0.18s var(--ease), opacity var(--fast), color var(--fast);
 }
 .btn b { font-weight: 700; color: var(--accent-text); overflow: hidden; text-overflow: ellipsis; }
-.btn .chev { margin-left: auto; padding-left: var(--space-2); font-size: var(--fs-glyph); font-weight: 700; line-height: 1; color: var(--text-muted); }
+.btn .ico { color: var(--accent-text); }
+.btn-primary .ico { color: inherit; }
+/* «Настройки» в шапке — заметной кнопкой с подписью, как в Streamly. */
+.settings-btn { font-weight: 700; border-color: var(--border-strong); }
+.btn .chev { margin-left: auto; color: var(--text-muted); }
 .btn:hover { background: var(--surface-hover); }
-.btn:active { transform: scale(0.96); transition-duration: 0.08s; }
-.btn:disabled { opacity: 0.5; cursor: default; transform: none; }
+.btn:disabled { opacity: 0.5; cursor: default; }
 .btn-primary { border: none; color: var(--on-accent); background: var(--accent); }
 .btn-primary:hover { background: var(--accent-strong); }
 /* Стратегия — строкой во всю ширину (длинные имена вроде FAKE TLS AUTO ALT2 не обрезаются), под ней
@@ -345,13 +383,14 @@ body:not([data-layout='narrow']) .col > .panel:last-child { flex: 1 0 auto; }
   height: calc(var(--control) - 2 * var(--space-1) - 2px); padding: 0 var(--space-2);
   border-radius: calc(var(--radius) - var(--space-1));
   font-weight: 600; color: var(--text-muted);
-  transition: background-color var(--medium), color var(--fast), box-shadow var(--medium), transform var(--medium);
+  transition: background-color var(--medium), color var(--fast), box-shadow var(--medium), scale 0.18s var(--ease);
 }
-.segmented button:active { transform: scale(0.96); }
 .segmented button.active { color: var(--text); background: var(--surface); box-shadow: 0 1px 3px rgba(0, 0, 0, 0.12); }
 :root[data-theme='dark'] .segmented button.active, :root[data-theme='oled'] .segmented button.active { background: var(--surface-hover); }
 
-.dot { width: 0.55rem; height: 0.55rem; border-radius: 50%; background: currentColor; flex: 0 0 0.55rem; position: relative; }
+.dot { width: var(--dot); height: var(--dot); border-radius: 50%; background: currentColor; flex: 0 0 var(--dot); position: relative; }
+.btn.spin .ico { animation: spin 0.9s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
 .main-status.busy .dot::after {
   content: ''; position: absolute; inset: 0; border-radius: 50%; background: currentColor;
   animation: pulse 1.6s ease-out infinite;
@@ -404,10 +443,15 @@ body.sheet-open .notice-toast.out { transform: translateY(-10px) scale(0.98); }
 /* ---------- Панели (стратегии, настройки): в колонке — карточка, иначе — в листе ---------- */
 
 .panel { display: flex; flex-direction: column; }
+.panel > * { flex-shrink: 0; }
 .col > .panel, .slot-card > .panel, .journal-card { padding: var(--pad); }
 .panel-head { display: flex; align-items: center; gap: var(--gap); margin-bottom: var(--gap); min-height: var(--control); }
 .panel-head h2 { flex: 1; margin: 0; font-size: var(--fs-xl); font-weight: 700; letter-spacing: -0.01em; line-height: 1.2; }
-.sheet .panel-head { padding-right: calc(var(--control) + var(--space-2)); }
+/* В листе заголовок стоит на месте: строки уходят под него, а не под крестик. */
+.sheet .panel-head {
+  position: sticky; top: 0; z-index: 1; box-sizing: content-box; margin-bottom: 0;
+  padding: var(--pad) calc(var(--control) + var(--space-2)) var(--gap) 0; background: var(--surface);
+}
 .panel-actions { display: flex; gap: var(--space-2); margin-bottom: var(--gap); }
 
 .slot:empty { display: none; }
@@ -431,8 +475,8 @@ body.sheet-open .notice-toast.out { transform: translateY(-10px) scale(0.98); }
   border: 1px solid var(--border); border-bottom: none;
   animation: slide var(--slow) both;
 }
-.sheet > .slot { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: var(--pad) calc(var(--pad) - 10px); }
-.sheet-close { position: absolute; top: var(--pad); right: var(--pad); z-index: 1; }
+.sheet > .slot { flex: 1 1 auto; min-height: 0; overflow-y: auto; scrollbar-gutter: stable both-edges; padding: 0 calc(var(--pad) - 10px) var(--pad); }
+.sheet-close { position: absolute; top: var(--pad); right: var(--pad); z-index: 2; }
 @keyframes slide { from { transform: translateY(100%); } }
 
 .list { display: grid; grid-template-columns: repeat(auto-fill, minmax(11rem, 1fr)); gap: var(--space-1); align-content: start; }
@@ -440,67 +484,88 @@ body.sheet-open .notice-toast.out { transform: translateY(-10px) scale(0.98); }
   display: flex; align-items: center; gap: var(--space-2); min-width: 0;
   min-height: var(--control); padding: var(--space-1) var(--space-3); border-radius: var(--radius); border: none;
   background: transparent; text-align: left; font-weight: 600; line-height: 1.2;
-  transition: background-color var(--fast), color var(--fast), transform var(--medium);
+  transition: background-color var(--fast), color var(--fast), scale 0.18s var(--ease);
 }
 .list button .name { overflow-wrap: anywhere; }
 .list button:hover { background: var(--surface-2); }
-.list button:active { transform: scale(0.97); }
 .list button:disabled { cursor: default; opacity: 0.6; }
-.list button .radio { width: 1.15rem; height: 1.15rem; border-radius: 50%; border: 2px solid var(--border-strong); flex: 0 0 1.15rem; display: grid; place-items: center; transition: border-color var(--fast); }
+.list button .radio { width: var(--ico); height: var(--ico); border-radius: 50%; border: 2px solid var(--border-strong); flex: 0 0 var(--ico); display: grid; place-items: center; transition: border-color var(--fast); }
 .list button.active { background: var(--accent-soft); color: var(--accent-text); }
 .list button.active .radio { border-color: var(--accent); }
-.list button.active .radio::after { content: ''; width: 0.55rem; height: 0.55rem; border-radius: 50%; background: var(--accent); }
+.list button.active .radio::after { content: ''; width: var(--dot); height: var(--dot); border-radius: 50%; background: var(--accent); }
 .list button.trying { box-shadow: inset 0 0 0 2px var(--accent); opacity: 1; }
-.list button .tag { margin-left: calc(-1 * var(--space-1)); width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--success); flex: 0 0 0.5rem; }
+.list button .proven { margin-left: auto; color: var(--success); }
+.list-head { margin: var(--space-2) 0 var(--space-1); font-size: var(--fs-sm); font-weight: 700; color: var(--text-muted); }
+.list-head:first-child { margin-top: 0; }
 
-.group { display: flex; flex-direction: column; }
 .row { display: flex; align-items: center; gap: var(--gap); min-height: var(--row); padding: var(--space-1) 0; border-bottom: 1px solid var(--border); }
 .row:last-child { border-bottom: none; }
 .row-title { flex: 1; min-width: 0; font-weight: 600; }
+.row-title small { display: block; font-size: var(--fs-sm); font-weight: 500; line-height: 1.3; color: var(--text-muted); }
 .row-stack { flex-wrap: wrap; row-gap: var(--space-2); padding: var(--space-2) 0; }
 .row-stack .row-title { flex: 0 1 auto; margin-right: auto; }
 
-/* Заголовок раздела — той же высоты и с тем же левым краем, что строки настроек. */
-.disclosure {
-  display: flex; align-items: center; width: 100%;
-  height: var(--row); padding: 0;
-  border: none; border-top: 1px solid var(--border); background: transparent;
-  font-size: var(--fs-lg); font-weight: 700; text-align: left;
+/* Настройки: вкладки сверху, на странице — карточки с подписью, как в Streamly. */
+.tabs { display: flex; gap: var(--space-1); padding: var(--space-1); margin-bottom: var(--gap); border-radius: var(--radius); background: var(--surface-2); }
+.tab {
+  flex: 1 1 auto; display: flex; align-items: center; justify-content: center; gap: 0.35rem; min-width: 0;
+  height: calc(var(--control) - var(--space-1)); padding: 0 0.3rem; border: none; border-radius: calc(var(--radius) - var(--space-1));
+  background: transparent; color: var(--text-muted); font-weight: 600; white-space: nowrap;
+  transition: background-color var(--fast), color var(--fast), scale 0.18s var(--ease);
 }
-.disclosure .chev { margin-left: auto; font-size: var(--fs-glyph); font-weight: 700; color: var(--text-muted); transition: transform var(--medium); }
-.disclosure[aria-expanded='true'] .chev { transform: rotate(90deg); }
-.collapse {
-  display: grid; grid-template-rows: 0fr; opacity: 0; visibility: hidden;
-  transition: grid-template-rows var(--slow), opacity 0.3s var(--ease), visibility 0s 0.5s;
-}
-.collapse > .inner { min-height: 0; overflow: hidden; display: flex; flex-direction: column; gap: var(--space-2); }
-.collapse.open { grid-template-rows: 1fr; opacity: 1; visibility: visible; transition: grid-template-rows var(--slow), opacity 0.3s var(--ease), visibility 0s; }
-.collapse.open > .inner { padding-bottom: var(--space-2); }
+.tab:hover { color: var(--text); }
+.tab.active { background: var(--accent-soft); color: var(--accent-text); }
+.pages { display: grid; align-items: start; }
+.tab-page { grid-area: 1 / 1; min-width: 0; display: flex; flex-direction: column; gap: var(--gap); visibility: hidden; opacity: 0; transform: translateY(6px); }
+.tab-page.active { visibility: visible; opacity: 1; transform: none; transition: opacity 0.2s var(--ease), transform 0.2s var(--ease); }
+#page-journal { align-self: stretch; }
+.journal-inner { flex: 1; display: flex; flex-direction: column; }
+.journal-inner .log-wrap { flex: 1; }
+.journal-inner .log { flex: 1 1 14rem; height: 14rem; }
+
+.group { display: flex; flex-direction: column; border-radius: var(--radius); background: var(--surface-2); padding: var(--space-2) var(--space-3); }
+.group-head { display: flex; align-items: center; gap: var(--space-2); min-height: 1.9rem; margin: 0; font-size: var(--fs-sm); font-weight: 700; color: var(--text-muted); }
+.group-head .ico { color: var(--accent-text); }
+/* Поля и кнопки внутри карточки — на фоне листа, иначе сливаются с ней. */
+.group .segmented, .group .btn, .group .select { background-color: var(--surface); }
+.group .btn:hover { background-color: var(--surface-hover); }
+.group .btn-primary { background-color: var(--accent); }
+.group .btn-primary:hover { background-color: var(--accent-strong); }
+.group .segmented button.active { background: var(--accent-soft) !important; color: var(--accent-text); box-shadow: none; }
+.group .row-stack .segmented { flex: 1 1 100%; }
+.group .row-stack .segmented button { padding: 0 0.35rem; }
+/* Строка-кнопка: вся строка нажимается. */
+.row-btn { width: 100%; border: none; border-bottom: 1px solid var(--border); background: transparent; text-align: left; padding: var(--space-2) 0; transition: scale 0.18s var(--ease); }
+.row-btn > .ico:first-child { color: var(--accent-text); }
+.row-btn .chev { color: var(--text-muted); transition: translate var(--fast); }
+.row-btn:hover .chev { translate: 3px 0; color: var(--text); }
+.link-grid { display: grid; grid-template-columns: 1fr 1fr; gap: var(--space-2); padding: var(--space-1) 0; }
+.link-grid .btn { justify-content: space-between; padding: 0 var(--space-3); }
 
 .log-wrap { display: flex; flex-direction: column; gap: var(--space-2); }
 .log {
-  margin: 0; max-height: 16rem; overflow: auto; scrollbar-gutter: stable;
+  margin: 0; height: 16rem; overflow: auto; scrollbar-gutter: stable;
   padding: var(--space-2) var(--space-3); border-radius: var(--radius);
   background: var(--surface-2); font: var(--fs-sm)/1.5 'Cascadia Mono', Consolas, monospace;
-  white-space: pre-wrap; word-break: break-word; user-select: text;
+  white-space: pre-wrap; word-break: break-word; user-select: text; contain: layout paint style;
 }
 .journal-card { display: flex; flex-direction: column; min-height: 11rem; }
 .journal-card .log-wrap { flex: 1; min-height: 0; }
-.journal-card .log { flex: 1; max-height: none; min-height: 4.5rem; }
-.about { margin: var(--space-1) 0 var(--space-2); font-weight: 600; }
+.journal-card .log { flex: 1; height: auto; min-height: 4.5rem; }
+.log-wrap .segmented button { flex: 1 1 0; }
 
 
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
 }
-body[data-journal='card'] .journal-toggle { display: none !important; }
+body[data-journal='card'] :is(#tab-journal, #page-journal) { display: none; }
 
 /* Цветные значки карточек и голубой акцент Telegram. */
 .card-icon {
   width: var(--control-lg); height: var(--control-lg); flex: 0 0 var(--control-lg); border-radius: var(--radius);
   display: grid; place-items: center; background: var(--accent-soft); color: var(--accent);
 }
-.card-icon svg { width: 1.55rem; height: 1.55rem; }
+.card-icon .ico { width: var(--ico-lg); height: var(--ico-lg); }
 .tg-card .card-icon { background: var(--sky-soft); color: var(--sky); }
 .tg-card .switch.on { background: var(--sky); }
 .tg-card .btn-primary { background: var(--sky); }
@@ -512,7 +577,7 @@ body[data-journal='card'] .journal-toggle { display: none !important; }
 /* Смена темы: весь экран сразу переходит в новые цвета плавным наплывом (View Transitions),
    без отдельных запаздывающих переходов цвета у значков и кнопок. */
 .theme-switching, .theme-switching *, .theme-switching *::before, .theme-switching *::after { transition: none !important; }
-::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.45s; animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1); }
+::view-transition-old(root), ::view-transition-new(root) { animation-duration: 0.3s; animation-timing-function: cubic-bezier(0.22, 1, 0.36, 1); }
 
 /* Логотип в окне — цвета из темы: обводка не сливается с фоном ни в светлой, ни в тёмной теме. */
 .brand-mark .logo-fill { fill: var(--logo-fill); }
@@ -530,14 +595,12 @@ body[data-journal='card'] .journal-toggle { display: none !important; }
 }
 .footer-update {
   border: none; background: var(--accent-soft); color: var(--accent-text); font-weight: 700; font-size: var(--fs-sm);
-  height: 100%; padding: 0 var(--space-3); border-radius: var(--radius-pill); transition: background-color var(--fast), transform var(--medium);
+  height: 100%; padding: 0 var(--space-3); border-radius: var(--radius-pill); transition: background-color var(--fast), scale 0.18s var(--ease);
 }
 .footer-update:hover { background: var(--accent); color: var(--on-accent); }
-.footer-update:active { transform: scale(0.96); }
-.updates { border-top: 1px solid var(--border); }
 .version-num { color: var(--accent-text); font-weight: 700; margin-left: var(--space-1); }
 /* Надпись меняется («Проверить», «Проверка…», «Обновить до X», «Скачиваю 40 %») — ширина не прыгает. */
-#upd-btn { min-width: 11rem; flex: 0 0 auto; }
+#upd-btn { min-width: 10rem; flex: 0 0 auto; }
 
 /* Быстрые настройки: часть строк скрыта, поэтому линия — над строкой (у первой видимой её нет), а не под. */
 .quick-card .row { border-bottom: none; }
